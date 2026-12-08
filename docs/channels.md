@@ -98,6 +98,8 @@ A new target Agent or saving user resets the route's managed Thread bindings. An
 
 The plugin submits directly through the host Service and uses the same idempotency key when retrying an uncertain submission.
 
+The Run input includes a separate `Channel source` entry with the platform, conversation kind, message ID, and the adapter's `bot_mentioned` status. The status is `true` when the adapter identified this bot as addressed, `false` when it found no such signal, and `null` when it supplies no mention status. The message body follows separately. Attachment listings include each file's one-based index, kind, and filename. Use `channel_get_message` for full stored details such as QQ card data and quote metadata.
+
 Channel delivery adds these Harness tools to the target Agent for that run:
 
 - `channel_list_messages` reads recent incoming messages and attachment metadata from the originating conversation.

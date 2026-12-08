@@ -417,6 +417,8 @@ class ChannelTools(AbstractHarnessPlugin):
                 instructions="Use channel_send_message to reply in the originating chat. Normal assistant text is "
                 "shown only in Console. Use channel_list_messages to inspect recent chat context. "
                 "Replies use the message that started the run. "
+                "In Channel source, bot_mentioned=true means the adapter marked this bot as addressed, "
+                "false means it did not, and null means the adapter provides no mention status. "
                 "When reading, use the message_id from Channel source to select the input. "
                 "Use channel_get_attachment to inspect QQ images and stickers or save other files. "
                 "To send a generated image or sticker, pass rich={type:'media',path:'/absolute/environment/path'} "

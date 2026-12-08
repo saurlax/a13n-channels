@@ -276,35 +276,6 @@ class Deliveries:
         if route.thread_policy in {"conversation", "sender"}:
             conversation = job["conversation_id"] if route.thread_policy == "conversation" else job["destination"]
             scope = (job["binding_id"], job["channel_id"], job["account_id"], job["kind"], conversation)
-        source = json.dumps(
-            {
-                "channel": platform,
-                "kind": message.kind,
-                "conversation_id": message.conversation_id,
-                "sender_id": message.sender_id,
-                "message_id": message.id,
-                "timestamp": message.timestamp,
-            },
-            ensure_ascii=False,
-        )
-        header = f"Channel source: {source}\n"
-        if message.attachments:
-            attachments = [
-                {"index": index, **attachment.model_dump(exclude_none=True)}
-                for index, attachment in enumerate(message.attachments, start=1)
-            ]
-            header += "Channel attachments: " + json.dumps(attachments, ensure_ascii=False) + "\n"
-        if message.structured:
-            structured = json.dumps(message.structured, ensure_ascii=False)
-            header += (
-                "Channel structure: " + (structured if len(structured) <= 8192 else "[See channel history]") + "\n"
-            )
-        header += "\nMessage:\n"
-        body = {
-            "agent_id": job["agent_id"],
-            "delivery": "steer",
-            "payload": {"content": [{"type": "text", "text": (header + message.text)[:65536]}]},
-        }
         key = job["tool_key"]
         generation = route.context_generation
         if key is not None:
@@ -312,6 +283,27 @@ class Deliveries:
             thread_id, body = request["thread_id"], request["body"]
             generation = request.get("context_generation", 0)
         else:
+            source = {
+                "channel": platform,
+                "kind": message.kind,
+                "message_id": message.id,
+                "bot_mentioned": message.bot_mentioned,
+            }
+            header = "Channel source: " + json.dumps(source, ensure_ascii=False)
+            if message.attachments:
+                attachments = [
+                    {"index": index, "kind": attachment.kind, "filename": attachment.filename}
+                    for index, attachment in enumerate(message.attachments, start=1)
+                ]
+                header += "\nChannel attachments: " + json.dumps(attachments, ensure_ascii=False)
+            content = [{"type": "text", "text": header}]
+            if message.text:
+                content.append({"type": "text", "text": message.text[:65536]})
+            body = {
+                "agent_id": job["agent_id"],
+                "delivery": "steer",
+                "payload": {"content": content},
+            }
             if scope is not None:
                 thread_id = await self.retained_thread(job["workspace_id"], scope, route.context_idle_seconds)
             agent = await agents.get_agent(self.runtime.storage, actor, job["workspace_id"], job["agent_id"])
@@ -321,7 +313,7 @@ class Deliveries:
                 self.runtime.storage, actor, job["workspace_id"], agent.id, agent.default_revision_id
             )
             if platform == "qq" and qq_context and message.attachments:
-                body["payload"]["content"].extend(
+                content.extend(
                     await self.inline_images(job, account, actor, revision.config.model, message, qq_context)
                 )
             plugins = [
