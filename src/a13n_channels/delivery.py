@@ -61,6 +61,18 @@ def failure_notice(status: str, failure: Failure | None) -> str:
     return "Agent request failed. Please try again later or contact the administrator."
 
 
+# Frozen delivery requests retain the original payload key across Service versions.
+MESSAGE_INPUT_FIELD = "input" if "input" in Message.model_fields else "payload"
+
+
+def _service_message_body(body: dict[str, object]) -> dict[str, object]:
+    if MESSAGE_INPUT_FIELD == "payload":
+        return body
+    request = body.copy()
+    request["input"] = request.pop("payload")
+    return request
+
+
 class Deliveries:
     def __init__(
         self, store: Accounts, runtime: Runtime, send_reply: Callable[[sqlite3.Row, str, str], Awaitable[str]]
@@ -204,7 +216,7 @@ class Deliveries:
         body = NewThread.model_validate(
             {
                 "agent_id": route.wake_agent_id,
-                "payload": {
+                MESSAGE_INPUT_FIELD: {
                     "content": [
                         {
                             "type": "text",
@@ -354,7 +366,7 @@ class Deliveries:
                 actor,
                 job["workspace_id"],
                 thread_id,
-                Message.model_validate(body),
+                Message.model_validate(_service_message_body(body)),
                 request_key=key,
             )
         else:
@@ -362,7 +374,7 @@ class Deliveries:
                 self.runtime,
                 actor,
                 job["workspace_id"],
-                NewThread.model_validate(body),
+                NewThread.model_validate(_service_message_body(body)),
                 request_key=key,
             )
         await asyncio.to_thread(self.save_receipt, job, scope, receipt.thread.id, receipt.entry.id, generation)
