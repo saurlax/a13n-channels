@@ -32,6 +32,16 @@ def prompt_name(message):
     return channel_input(message)[1].split(": prompt-", 1)[1]
 
 
+@pytest.mark.parametrize("field", ["input", "payload"])
+def test_frozen_delivery_payload_maps_to_service_input(field, monkeypatch):
+    monkeypatch.setattr(delivery, "MESSAGE_INPUT_FIELD", field)
+    payload = {"content": [{"type": "text", "text": "sender: message"}]}
+    frozen = {"agent_id": "agent", "payload": payload}
+
+    assert delivery._service_message_body(frozen) == {"agent_id": "agent", field: payload}
+    assert frozen == {"agent_id": "agent", "payload": payload}
+
+
 def store_for(tmp_path):
     key = SecretStr(base64.b64encode(b"k" * 32).decode())
     return Accounts(tmp_path / "channels.sqlite3", KeyRing(active_key_id="test", keys={"test": key}))
