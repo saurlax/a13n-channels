@@ -222,8 +222,7 @@ class Deliveries:
                                     },
                                     ensure_ascii=False,
                                 )
-                                + "\n\nMessage:\n"
-                                + message.text
+                                + f"\n\n{message.sender_id}: {message.text}"
                             )[:65536],
                         }
                     ],
@@ -286,7 +285,6 @@ class Deliveries:
             source = {
                 "channel": platform,
                 "kind": message.kind,
-                "message_id": message.id,
                 "bot_mentioned": message.bot_mentioned,
             }
             header = "Channel source: " + json.dumps(source, ensure_ascii=False)
@@ -296,9 +294,11 @@ class Deliveries:
                     for index, attachment in enumerate(message.attachments, start=1)
                 ]
                 header += "\nChannel attachments: " + json.dumps(attachments, ensure_ascii=False)
-            content = [{"type": "text", "text": header}]
+            text = f"{header}\n\n{message.sender_id}:"
             if message.text:
-                content.append({"type": "text", "text": message.text[:65536]})
+                text += f" {message.text}"
+            # Console treats subsequent user text parts as guidance in the Run timeline.
+            content = [{"type": "text", "text": text[:65536]}]
             body = {
                 "agent_id": job["agent_id"],
                 "delivery": "steer",

@@ -81,7 +81,7 @@ Matching sources are ranked by exact conversation ID, repository, specific accou
 
 Saving authorizes the route to submit inputs under the saving user's identity. The plugin loads that person's current workspace grants for each delivery and uses only the read and run verbs. Losing either grant pauses delivery. Saving as a different user starts fresh Threads. Routes created by the previous HTTP-based implementation require one save to authorize in-process delivery. Remove its delivery URL and Runner key settings when upgrading.
 
-Each matched message is submitted as one user input containing its source metadata, text, and any available QQ attachment and structure metadata. New messages for the same delivery binding steer a compatible active Run. The host delivers immediately when supported and otherwise incorporates the message at a safe boundary. An idle Thread starts a Run. The per-message Thread policy always starts a fresh Run. The route selects one of four Thread policies:
+Each matched message is submitted as one user input. New messages for the same delivery binding steer a compatible active Run. The host delivers immediately when supported and otherwise incorporates the message at a safe boundary. An idle Thread starts a Run. The per-message Thread policy always starts a fresh Run. The route selects one of four Thread policies:
 
 | Policy | Thread scope |
 | --- | --- |
@@ -98,7 +98,7 @@ A new target Agent or saving user resets the route's managed Thread bindings. An
 
 The plugin submits directly through the host Service and uses the same idempotency key when retrying an uncertain submission.
 
-The Run input includes a separate `Channel source` entry with the platform, conversation kind, message ID, and the adapter's `bot_mentioned` status. The status is `true` when the adapter identified this bot as addressed, `false` when it found no such signal, and `null` when it supplies no mention status. The message body follows separately. Attachment listings include each file's one-based index, kind, and filename. Use `channel_get_message` for full stored details such as QQ card data and quote metadata.
+The Run receives a single text part with `Channel source` metadata followed by `sender_id: message`. The metadata includes the platform, conversation kind, and the adapter's `bot_mentioned` status. The status is `true` when the adapter identified this bot as addressed, `false` when it found no such signal, and `null` when it supplies no mention status. Attachment listings include each file's one-based index, kind, and filename. Use `channel_get_message` for full stored details such as QQ card data and quote metadata.
 
 Channel delivery adds these Harness tools to the target Agent for that run:
 
@@ -107,7 +107,7 @@ Channel delivery adds these Harness tools to the target Agent for that run:
 - `channel_get_attachment` views a QQ image or sticker, or saves a QQ attachment into the Agent Environment.
 - `channel_send_message` replies to the message that started the Run. It accepts text or QQ rich content. QQ and Weixin use that message's reply context.
 
-When a Run receives multiple channel messages, use the intended message ID to select the conversation for reads. The reply tool selects the triggering message even when later inputs steer the same Run. Assistant text stays in Console. The tools resolve the conversation from the Run's delivery record and require a currently enabled route and account. Failed deliveries and unconfirmed sends appear in route status. A replay of the same send call never resends an unconfirmed reply.
+Reads default to the latest channel input in the Run. Use a message ID returned by the tools to select an earlier input when needed. The reply tool selects the triggering message even when later inputs steer the same Run. Assistant text stays in Console. The tools resolve the conversation from the Run's delivery record and require a currently enabled route and account. Failed deliveries and unconfirmed sends appear in route status. A replay of the same send call never resends an unconfirmed reply.
 
 If the target Run fails or is cancelled, Channels sends a short notice in the conversation of the message that started it. This also applies after a Run resumes. The notice uses fixed text for known failure categories and a generic message for other errors. The delivery stays failed. Channels records the send before contacting the platform and skips that attempt during recovery if confirmation is missing.
 
@@ -139,7 +139,7 @@ The configured Channels tools are available in regular, scheduled, and routed ru
 
 QQ C2C and group sends upload bytes or a URL to obtain a media receipt. Large files use QQ's multipart upload flow. Guild and guild DM media use the image field or an image file. The QQ reply API accepts the same text and rich message objects with HTTPS URLs for media. QQ controls availability of file types, custom cards, keyboards, quotes, and proactive messages for each bot and conversation.
 
-QQ history preserves images, custom sticker markers, emoji labels, audio, video, files, quotes, cards, and forwarded chat records supplied in Gateway events. Attachment URLs stay private. Pass `message_id` and the reported one-based `index` to `channel_get_attachment` to inspect an image or sticker. Supply an absolute Environment `save_path` for other attachments or to save a larger image. For older messages in the same conversation, identify the current delivery with `source_message_id`. Temporary QQ links can expire. A fresh message supplies a new link.
+QQ history preserves images, custom sticker markers, emoji labels, audio, video, files, quotes, cards, and forwarded chat records supplied in Gateway events. Attachment URLs stay private. Pass the reported one-based `index` to `channel_get_attachment` to inspect an image or sticker from the latest input. Supply an absolute Environment `save_path` for other attachments or to save a larger image. For older history, pass the attachment's `message_id` and the ID of a Run input from that conversation as `source_message_id`. Temporary QQ links can expire. A fresh message supplies a new link.
 
 When an incoming QQ message has one to four images or stickers totaling at most 10 MiB, Channels includes them with the text as image inputs for a vision-capable target model. The route owner needs current workspace write access to create the image Assets. These Assets follow Service's workspace visibility and retention rules. Messages with more images, unavailable images, or a text-only model still deliver text and attachment metadata. Files, videos, and audio download on demand through `channel_get_attachment`.
 

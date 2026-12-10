@@ -24,8 +24,12 @@ from a13n_channels.routing import RouteInput, Source, select_route
 
 
 def channel_input(message):
-    header, text, *_ = message.payload.content
-    return json.loads(header.text.splitlines()[0].removeprefix("Channel source: ")), text.text
+    header, text = message.payload.content[0].text.split("\n\n", 1)
+    return json.loads(header.splitlines()[0].removeprefix("Channel source: ")), text
+
+
+def prompt_name(message):
+    return channel_input(message)[1].split(": prompt-", 1)[1]
 
 
 def store_for(tmp_path):
@@ -187,14 +191,14 @@ def test_qq_mention_reaches_model_in_channel_source(
             inputs.Offered("entry", "message", "workspace", body.payload.model_dump(mode="json")),
             configuration=None,
         )
-        source, message = parts
-        assert json.loads(source.content.removeprefix("Channel source: ")) == {
+        (part,) = parts
+        source, message = part.content.split("\n\n", 1)
+        assert json.loads(source.removeprefix("Channel source: ")) == {
             "channel": "qq",
             "kind": kind,
-            "message_id": "message",
             "bot_mentioned": mentioned,
         }
-        assert message.content == text
+        assert message == f"sender: {text}"
         stored = (await store.query("SELECT payload FROM qq_messages"))[0]["payload"]
         assert json.loads(stored)["structured"]["native_reference_id"] == "native-quote-id"
 
@@ -325,15 +329,16 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
             assert message.delivery == "steer"
             assert message.options.overrides.plugins[0].plugin_key == "saurlax.channels.delivery"
             metadata, text = channel_input(message)
-            assert text == f"prompt-{metadata['message_id']}"
-            identifier = metadata["message_id"]
+            identifier = prompt_name(message)
+            sender = "other" if identifier == "other-source" else "user"
+            assert text == f"{sender}: prompt-{identifier}"
             assert metadata == {
                 "channel": platform,
                 "kind": "private",
-                "message_id": identifier,
                 "bot_mentioned": None,
             }
-            _, *extra = message.payload.content[0].text.splitlines()
+            header, _ = message.payload.content[0].text.split("\n\n", 1)
+            _, *extra = header.splitlines()
             if platform == "qq" and identifier == "first":
                 assert len(extra) == 1 and extra[0].startswith("Channel attachments: ")
                 attachments = json.loads(extra[0].removeprefix("Channel attachments: "))
@@ -344,7 +349,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
                 assert "rkey=private" not in extra[0]
             else:
                 assert not extra
-            parts = message.payload.content[2:]
+            parts = message.payload.content[1:]
             if image_case == "inline" and identifier == "first":
                 assert [part.asset_id for part in parts] == created_assets
                 assert len(parts) == 4
@@ -468,7 +473,7 @@ def test_thread_destination_controls_reuse_and_queue_order(
         submissions = {}
 
         def accept(message, thread_id=None):
-            name = channel_input(message)[0]["message_id"]
+            name = prompt_name(message)
             target = thread_id or f"new-{name}"
             submissions[name] = target
             return SimpleNamespace(thread=SimpleNamespace(id=target), entry=SimpleNamespace(id=name)), True
@@ -519,14 +524,14 @@ def test_managed_thread_rolls_over_after_idle_and_freezes_retry(tmp_path, monkey
         submissions = []
 
         async def create(_runtime, _actor, _workspace, message, *, request_key):
-            name = channel_input(message)[0]["message_id"]
+            name = prompt_name(message)
             submissions.append((name, None, request_key))
             if name == "expired" and len(submissions) == 4:
                 raise ServiceError("unavailable", "Retry this submission.")
             return SimpleNamespace(thread=SimpleNamespace(id=f"new-{name}"), entry=SimpleNamespace(id=name)), True
 
         async def append(_runtime, _actor, _workspace, thread_id, message, *, request_key):
-            name = channel_input(message)[0]["message_id"]
+            name = prompt_name(message)
             submissions.append((name, thread_id, request_key))
             return SimpleNamespace(thread=SimpleNamespace(id=thread_id), entry=SimpleNamespace(id=name)), True
 
@@ -602,12 +607,12 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
             return SimpleNamespace(thread=SimpleNamespace(id=thread_id), entry=SimpleNamespace(id=name)), True
 
         async def create(_runtime, _actor, _workspace, body, *, request_key):
-            name = channel_input(body)[0]["message_id"]
+            name = prompt_name(body)
             submissions.append((name, None, request_key))
             return receipt(name, f"thread-{name}")
 
         async def append(_runtime, _actor, _workspace, thread_id, body, *, request_key):
-            name = channel_input(body)[0]["message_id"]
+            name = prompt_name(body)
             submissions.append((name, thread_id, request_key))
             if name == "retry" and clock.now == 100:
                 raise ServiceError("unavailable", "Receipt unavailable.")
@@ -766,6 +771,7 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, tmp_path, monk
         routes = await store.routes("workspace")
         await deliveries.advance((await jobs())[0], account, routes)
         assert submitted[0][0].agent_id == route.wake_agent_id
+        assert submitted[0][0].payload.content[0].text.endswith(f"\n\n{group.sender_id}: {group.text}")
         assert submitted[0][0].options.overrides.output_spec.schema_ is None
         assert (await jobs())[0]["status"] == "wake_submitted"
         await deliveries.advance((await jobs())[0], account, routes)
@@ -774,7 +780,7 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, tmp_path, monk
         if expected == "queued":
             await deliveries.advance((await jobs())[0], account, routes)
             assert submitted[1][0].agent_id == route.agent_id
-            assert channel_input(submitted[1][0])[1] == group.text
+            assert channel_input(submitted[1][0])[1] == f"{group.sender_id}: {group.text}"
             assert submitted[1][1] != submitted[0][1]
             assert (await jobs())[0]["status"] == "submitted"
 
@@ -906,10 +912,10 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(tmp_path, m
         assert await plugin.channel_send_message(ctx, "reply") == receipt
         assert await plugin.channel_send_message(ctx, "reply") == receipt
         assert sent == [("source", "reply")]
-        full_message = await plugin.channel_get_message(ctx, "source")
+        full_message = await plugin.channel_get_message(ctx)
         assert full_message["structured"]["record"] and "qq_context" not in full_message
         assert full_message["attachments"][0]["filename"] == "photo.png"
-        image = await plugin.channel_get_attachment(ctx, 1, "source")
+        image = await plugin.channel_get_attachment(ctx, 1)
         assert image.content[0].data == png and downloads == [url]
         with pytest.raises(ModelRetry, match="selected conversation"):
             await plugin.channel_get_attachment(ctx, 1, "other-chat", source_message_id="source")
@@ -926,9 +932,10 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(tmp_path, m
         keys["steered-entry"] = "channels-second"
         assert await plugin.channel_send_message(ctx, "reply") == receipt
         assert len(sent) == 2
-        assert [message["id"] for message in await plugin.channel_list_messages(ctx, message_id="other-chat")] == [
-            "other-chat"
-        ]
+        assert (await plugin.channel_get_message(ctx))["id"] == "other-chat"
+        assert (await plugin.channel_get_message(ctx, "source"))["id"] == "source"
+        assert [message["id"] for message in await plugin.channel_list_messages(ctx)] == ["other-chat"]
+        assert [message["id"] for message in await plugin.channel_list_messages(ctx, message_id="source")] == ["source"]
         ctx.tool_call_id = "second-call"
         assert await plugin.channel_send_message(ctx, "second reply") == receipt
         assert sent[-1] == ("source", "second reply")
