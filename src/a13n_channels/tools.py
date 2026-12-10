@@ -419,7 +419,7 @@ class ChannelTools(AbstractHarnessPlugin):
                 "Replies use the message that started the run. "
                 "In Channel source, bot_mentioned=true means the adapter marked this bot as addressed, "
                 "false means it did not, and null means the adapter provides no mention status. "
-                "When reading, use the message_id from Channel source to select the input. "
+                "Reads default to the latest channel input in this run. "
                 "Use channel_get_attachment to inspect QQ images and stickers or save other files. "
                 "To send a generated image or sticker, pass rich={type:'media',path:'/absolute/environment/path'} "
                 "to channel_send_message.",
@@ -463,17 +463,15 @@ class ChannelTools(AbstractHarnessPlugin):
         rows = await active.store.query(
             f"""SELECT * FROM channel_deliveries WHERE tool_key IN ({placeholders})
                 AND workspace_id = ? AND agent_id = ? AND status IN ('queued', 'submitted')
-                AND (? IS NULL OR message_id = ?) LIMIT 2""",
+                AND (? IS NULL OR message_id = ?) ORDER BY rowid DESC LIMIT 2""",
             *keys,
             workspace_id,
             agent_id,
             message_id,
             message_id,
         )
-        if len(rows) > 1:
-            raise ModelRetry(
-                "Multiple channel messages are in this run. Pass the exact message_id from Channel source."
-            )
+        if message_id is not None and len(rows) > 1:
+            raise ModelRetry("That message ID matches multiple channel inputs in this run.")
         if not rows:
             raise ModelRetry("The channel delivery is no longer active.")
         job = rows[0]
@@ -520,7 +518,10 @@ class ChannelTools(AbstractHarnessPlugin):
         limit: Annotated[int, Field(ge=1, le=20)] = 10,
         message_id: Annotated[str, Field(min_length=1, max_length=1024)] | None = None,
     ) -> list[dict]:
-        """Read recent incoming messages and attachment metadata in the source conversation, newest first."""
+        """Read recent incoming messages in the latest input's conversation, newest first.
+
+        Pass a channel input's message_id to select its conversation instead.
+        """
         active, account, job = await self.source(ctx, message_id)
         return await read_messages(active.store, account, job["kind"], job["conversation_id"], limit)
 
@@ -528,11 +529,14 @@ class ChannelTools(AbstractHarnessPlugin):
         self,
         ctx: RunContext[AgentContext],
         index: AttachmentIndex,
-        message_id: MessageId,
+        message_id: MessageId | None = None,
         source_message_id: MessageId | None = None,
         save_path: EnvironmentPath | None = None,
     ) -> ToolReturn | dict:
-        """View a QQ image or sticker, or save an attachment. Pass source_message_id to open an older message."""
+        """Open an attachment on the latest channel input by index. Supply save_path to save it.
+
+        For older history, pass its message_id and the ID of a run input from that conversation as source_message_id.
+        """
         active, account, job = await self.source(ctx, source_message_id or message_id)
         return await read_qq_attachment(
             ctx,
@@ -540,7 +544,7 @@ class ChannelTools(AbstractHarnessPlugin):
             account,
             job["kind"],
             job["conversation_id"],
-            message_id,
+            message_id or job["message_id"],
             index,
             save_path,
         )
@@ -548,12 +552,16 @@ class ChannelTools(AbstractHarnessPlugin):
     async def channel_get_message(
         self,
         ctx: RunContext[AgentContext],
-        message_id: MessageId,
+        message_id: MessageId | None = None,
         source_message_id: MessageId | None = None,
     ) -> dict:
-        """Read a full stored message. To read older history, identify this run's source with source_message_id."""
+        """Read the full latest channel input. For older history, pass its message_id and the ID of a run input
+        from that conversation as source_message_id.
+        """
         active, account, job = await self.source(ctx, source_message_id or message_id)
-        payload = await history_message(active.store, account, job["kind"], job["conversation_id"], message_id)
+        payload = await history_message(
+            active.store, account, job["kind"], job["conversation_id"], message_id or job["message_id"]
+        )
         return ChannelMessage.model_validate(payload).model_dump()
 
     async def channel_send_message(
