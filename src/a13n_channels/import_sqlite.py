@@ -1,7 +1,8 @@
 """Offline import from a Channels SQLite file into the Service PostgreSQL database."""
 
 import argparse
-import fcntl
+import errno
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -11,16 +12,19 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from a13n_channels.database import database
+from a13n_channels.legacy_history import (
+    LEGACY_PLATFORMS,
+    finish_legacy_history,
+    legacy_message_columns,
+    prepare_legacy_history,
+    stage_legacy_messages,
+)
 
-LEGACY_TABLES = (
+UNCHANGED_TABLES = (
     "qq_accounts",
     "weixin_accounts",
     "github_accounts",
     "connector_accounts",
-    "qq_messages",
-    "weixin_messages",
-    "github_messages",
-    "connector_messages",
     "channel_routes",
     "channel_route_context_resets",
     "channel_threads",
@@ -29,21 +33,47 @@ LEGACY_TABLES = (
 )
 
 
+def lock_source(lock) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        try:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            if error.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise BlockingIOError from error
+            raise
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def require_columns(source: sqlite3.Connection, name: str, columns) -> None:
+    source_columns = {row["name"] for row in source.execute(f"PRAGMA table_info({name})")}
+    if not set(columns) <= source_columns:
+        raise ValueError(
+            f"Missing columns in {name}. Start the previous Channels release once to update the source schema."
+        )
+
+
 def import_sqlite(path: Path, url: str) -> dict[str, int]:
-    tables = [database.metadata.tables[database.name(name)] for name in LEGACY_TABLES]
+    tables = [database.metadata.tables[database.name(name)] for name in UNCHANGED_TABLES]
+    owned_tables = list(database.metadata.tables.values())
     engine = create_engine(url, hide_parameters=True)
     counts: dict[str, int] = {}
     try:
         with (
-            path.with_suffix(path.suffix + ".lock").open("a") as lock,
+            path.with_suffix(path.suffix + ".lock").open("a+b") as lock,
             closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source,
             engine.begin() as target,
         ):
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_source(lock)
             source.row_factory = sqlite3.Row
             source.execute("BEGIN")
-            target.execute(text("LOCK TABLE " + ", ".join(table.name for table in tables) + " IN EXCLUSIVE MODE"))
-            for table in tables:
+            target.execute(text("LOCK TABLE " + ", ".join(table.name for table in owned_tables) + " IN EXCLUSIVE MODE"))
+            for table in owned_tables:
                 if target.execute(select(1).select_from(table).limit(1)).first():
                     raise ValueError("The Channels PostgreSQL tables must be empty before importing.")
             for table in tables:
@@ -51,11 +81,7 @@ def import_sqlite(path: Path, url: str) -> dict[str, int]:
                 columns = [column.name for column in table.c if column.identity is None]
                 if name == "channel_sends":
                     columns = ["delivery_id", "call_id", "text", "status", "message_id"]
-                source_columns = {row["name"] for row in source.execute(f"PRAGMA table_info({name})")}
-                if not set(columns) <= source_columns:
-                    raise ValueError(
-                        f"Missing columns in {name}. Start the previous Channels release once to update the source schema."
-                    )
+                require_columns(source, name, columns)
                 cursor = source.execute(f"SELECT {', '.join(columns)} FROM {name} ORDER BY rowid")
                 counts[name] = 0
                 while batch := cursor.fetchmany(500):
@@ -66,6 +92,21 @@ def import_sqlite(path: Path, url: str) -> dict[str, int]:
                                 row["status"] = "unknown"
                     target.execute(table.insert(), rows)
                     counts[name] += len(batch)
+            prepare_legacy_history(target)
+            for platform in LEGACY_PLATFORMS:
+                name = f"{platform}_messages"
+                columns = legacy_message_columns(platform)
+                require_columns(source, name, columns)
+                projection = ", ".join(f"message.{column}" for column in columns)
+                cursor = source.execute(f"""
+                    SELECT {projection}, message.rowid AS legacy_sequence, account.workspace_id
+                    FROM {name} message JOIN {platform}_accounts account ON account.id = message.channel_id
+                    ORDER BY message.rowid
+                """)
+                counts[name] = 0
+                while batch := cursor.fetchmany(500):
+                    counts[name] += stage_legacy_messages(target, platform, map(dict, batch))
+            finish_legacy_history(target, database.name)
     finally:
         engine.dispose()
     return counts

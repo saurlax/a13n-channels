@@ -2,6 +2,8 @@
 
 import json
 import re
+from datetime import UTC, datetime
+from typing import Literal
 
 from a13n_service.infra.crypto import Envelope, KeyRing, SecretLocation
 from a13n_service.infra.db import Storage
@@ -15,8 +17,29 @@ from a13n_channels.channels.qq_content import QQInbound
 from a13n_channels.channels.weixin import WeixinCredentials
 from a13n_channels.database import QuerySession, Record, channel_transaction
 from a13n_channels.listeners import LEASE_SECONDS, Lease
-from a13n_channels.messages import ChannelMessage
+from a13n_channels.messages import (
+    ChannelMessage,
+    attachments_json,
+    conversation_title,
+    message_from_row,
+    parse_timestamp,
+    safe_structure,
+)
 from a13n_channels.routing import Route, RouteInput, enqueue, github_channel_ids, read_routes, validate_route
+
+LATEST_FIELDS = (
+    "latest_sequence",
+    "latest_message_id",
+    "latest_direction",
+    "latest_sender_id",
+    "latest_text",
+    "latest_attachments",
+    "latest_sent_at",
+)
+_NEWER = "(excluded.latest_sent_at, excluded.latest_sequence) >= (current.latest_sent_at, current.latest_sequence)"
+_UPDATE_LATEST = ", ".join(
+    f"{field} = CASE WHEN {_NEWER} THEN excluded.{field} ELSE current.{field} END" for field in LATEST_FIELDS
+)
 
 
 class Accounts:
@@ -31,6 +54,213 @@ class Accounts:
         async with self.transaction() as db:
             result = await db.execute(sql, args)
             return list(result.mappings()) if result.returns_rows else []  # type: ignore[attr-defined]
+
+    async def source_row(self, account: Record, message_id: str, *, private: bool = False) -> Record | None:
+        context_column = ", private.context" if private else ""
+        context_join = (
+            "LEFT JOIN @channel_message_contexts private ON private.message_id = message.id" if private else ""
+        )
+        rows = await self.query(
+            f"""SELECT message.*{context_column} FROM @channel_messages message {context_join}
+                WHERE message.workspace_id = ? AND message.channel_id = ? AND message.account_id = ?
+                  AND message.direction = 'incoming' AND message.external_message_id = ?""",
+            account["workspace_id"],
+            account["id"],
+            account["app_id"],
+            message_id,
+        )
+        return rows[0] if rows else None
+
+    async def source_message(self, account: Record, message_id: str) -> ChannelMessage | None:
+        row = await self.source_row(account, message_id)
+        return message_from_row(row) if row is not None else None
+
+    async def _lock_outbound_account(self, db: QuerySession, account: Record) -> bool:
+        # Serialize inserts with account deletion so the delete trigger sees every committed outbound row.
+        table = {
+            "qq": "qq_accounts",
+            "weixin": "weixin_accounts",
+            "github": "github_accounts",
+            "github_app": "github_accounts",
+        }.get(account["platform"], "connector_accounts")
+        identity = "bot_id" if table == "weixin_accounts" else "app_id"
+        result = await db.execute(
+            f"SELECT id FROM @{table} WHERE id = ? AND workspace_id = ? AND {identity} = ? FOR SHARE",
+            (account["id"], account["workspace_id"], account["app_id"]),
+        )
+        return result.first() is not None
+
+    async def _save_message(
+        self,
+        db: QuerySession,
+        account: Record,
+        kind: str,
+        conversation_id: str,
+        text: str,
+        external_message_id: str | None,
+        *,
+        direction: Literal["incoming", "outgoing"],
+        sent_at: datetime,
+        sender_id: str | None = None,
+        bot_mentioned: bool | None = None,
+        attachments: str = "[]",
+        structured: str = "{}",
+        name: str | None = None,
+        context: str | None = None,
+        reply_to_message_id: str | None = None,
+        delivery_id: str | None = None,
+        call_id: str | None = None,
+    ) -> bool:
+        conflict = (
+            "(channel_id, account_id, external_message_id) WHERE direction = 'incoming'"
+            if direction == "incoming"
+            else "(delivery_id, call_id) WHERE delivery_id IS NOT NULL AND call_id IS NOT NULL"
+        )
+        result = await db.execute(
+            f"""INSERT INTO @channel_messages
+               (id, workspace_id, channel_id, account_id, kind, conversation_id, direction, external_message_id,
+                reply_to_message_id, sender_id, text, bot_mentioned, attachments, structured, sent_at, delivery_id, call_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT {conflict} DO NOTHING RETURNING id, sequence""",
+            (
+                new_object_id("chmsg"),
+                account["workspace_id"],
+                account["id"],
+                account["app_id"],
+                kind,
+                conversation_id,
+                direction,
+                external_message_id,
+                reply_to_message_id,
+                sender_id,
+                text,
+                bot_mentioned,
+                attachments,
+                structured,
+                sent_at,
+                delivery_id,
+                call_id,
+            ),
+        )
+        saved = result.first()
+        if saved is None:
+            return False
+        message_id, sequence = saved
+        if context is not None:
+            await db.execute(
+                "INSERT INTO @channel_message_contexts (message_id, context) VALUES (?, ?)", (message_id, context)
+            )
+        await db.execute(
+            f"""INSERT INTO @channel_conversations AS current
+                 (channel_id, account_id, kind, conversation_id, workspace_id, name, {", ".join(LATEST_FIELDS)})
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (channel_id, account_id, kind, conversation_id) DO UPDATE SET
+                     name = COALESCE(excluded.name, current.name), {_UPDATE_LATEST}""",
+            (
+                account["id"],
+                account["app_id"],
+                kind,
+                conversation_id,
+                account["workspace_id"],
+                name,
+                sequence,
+                message_id,
+                direction,
+                sender_id,
+                text,
+                attachments,
+                sent_at,
+            ),
+        )
+        return True
+
+    async def _receive_message(
+        self, db: QuerySession, account: Record, message: ChannelMessage, context: str | None
+    ) -> bool:
+        structured = safe_structure(message.structured)
+        inserted = await self._save_message(
+            db,
+            account,
+            message.kind,
+            message.conversation_id,
+            message.text,
+            message.id,
+            direction="incoming",
+            sent_at=parse_timestamp(message.timestamp),
+            sender_id=message.sender_id,
+            bot_mentioned=message.bot_mentioned,
+            attachments=attachments_json.dump_json(message.attachments).decode(),
+            structured=json.dumps(structured, ensure_ascii=False),
+            name=conversation_title(message.structured.get("conversation_name"), message.structured.get("title")).get(
+                "conversation_name"
+            ),
+            context=context,
+        )
+        if inserted:
+            await enqueue(db, account["workspace_id"], account["app_id"], message)
+        return inserted
+
+    async def record_outbound(
+        self,
+        account: Record,
+        kind: str,
+        conversation_id: str,
+        text: str,
+        message_id: str | None,
+        *,
+        reply_to_message_id: str | None = None,
+    ) -> None:
+        async with self.transaction() as db:
+            if await self._lock_outbound_account(db, account):
+                await self._save_message(
+                    db,
+                    account,
+                    kind,
+                    conversation_id,
+                    text,
+                    message_id,
+                    direction="outgoing",
+                    sent_at=datetime.now(UTC),
+                    reply_to_message_id=reply_to_message_id,
+                )
+
+    async def finish_send(
+        self,
+        account: Record,
+        delivery_id: str,
+        call_id: str,
+        status: str,
+        message_id: str | None,
+        text: str,
+        *,
+        detail: str | None = None,
+        claim_token: str | None = None,
+    ) -> None:
+        async with self.transaction() as db:
+            record = status == "sent" and await self._lock_outbound_account(db, account)
+            updated = await db.execute(
+                """UPDATE @channel_sends AS send SET status = ?, message_id = ?, error = ?
+                   FROM @channel_deliveries delivery
+                   WHERE send.delivery_id = delivery.id AND send.delivery_id = ? AND send.call_id = ?
+                     AND (CAST(? AS text) IS NULL OR (send.status = 'sending' AND send.claim_token = ?))
+                   RETURNING delivery.kind, delivery.conversation_id, delivery.message_id AS source_message_id""",
+                (status, message_id, detail, delivery_id, call_id, claim_token, claim_token),
+            )
+            source = updated.mappings().first()
+            if record and source is not None:
+                await self._save_message(
+                    db,
+                    account,
+                    source["kind"],
+                    source["conversation_id"],
+                    text,
+                    message_id,
+                    direction="outgoing",
+                    sent_at=datetime.now(UTC),
+                    reply_to_message_id=source["source_message_id"],
+                    delivery_id=delivery_id,
+                    call_id=call_id,
+                )
 
     async def acquire_listener(self, lease: Lease) -> bool:
         return bool(
@@ -319,7 +549,7 @@ class Accounts:
             account = (
                 (
                     await db.execute(
-                        "SELECT app_id, workspace_id, organization_id FROM @qq_accounts WHERE id = ? AND app_secret = ? FOR SHARE",
+                        "SELECT id, app_id, workspace_id, organization_id FROM @qq_accounts WHERE id = ? AND app_secret = ? FOR SHARE",
                         (incoming.channel_id, generation),
                     )
                 )
@@ -328,23 +558,16 @@ class Accounts:
             )
             if account is None:
                 return False
-            payload = incoming.model_dump(mode="json", exclude_defaults=True)
+            context = None
             if isinstance(incoming, QQInbound) and (incoming.attachment_urls or incoming.event_reply_id):
-                payload["qq_context"] = self.seal(
+                context = self.seal(
                     account["organization_id"],
                     "channels.qq_messages",
                     "context",
                     self.qq_message_key(incoming.channel_id, account["app_id"], incoming.id),
                     json.dumps({"urls": incoming.attachment_urls, "event_reply_id": incoming.event_reply_id}).encode(),
                 )
-            saved = await db.execute(
-                """INSERT INTO @qq_messages (channel_id, account_id, message_id, payload)
-                   VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (incoming.channel_id, account["app_id"], incoming.id, json.dumps(payload, ensure_ascii=False)),
-            )
-            if saved.rowcount:
-                await enqueue(db, account["workspace_id"], account["app_id"], incoming)
-            return bool(saved.rowcount)
+            return await self._receive_message(db, account, incoming, context)
 
     @staticmethod
     def qq_message_key(channel_id: str, account_id: str, message_id: str) -> str:
@@ -384,8 +607,8 @@ class Accounts:
                 raise ChannelError("The channel listener no longer owns the account.", retryable=True)
             changed = (
                 await db.execute(
-                    "UPDATE @weixin_accounts SET cursor = ? WHERE id = ? AND credentials = ?",
-                    (cursor, channel_id, account["credentials"]),
+                    "UPDATE @weixin_accounts SET cursor = ? WHERE id = ? AND bot_id = ? AND credentials = ?",
+                    (cursor, channel_id, account["app_id"], account["credentials"]),
                 )
             ).rowcount
             if not changed:
@@ -402,15 +625,7 @@ class Accounts:
                     if context
                     else None
                 )
-                inserted = (
-                    await db.execute(
-                        "INSERT INTO @weixin_messages (channel_id, account_id, message_id, payload, context) "
-                        "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                        (channel_id, account["app_id"], message.id, message.model_dump_json(), stored),
-                    )
-                ).rowcount
-                if inserted:
-                    await enqueue(db, account["workspace_id"], account["app_id"], message)
+                await self._receive_message(db, account, message, stored)
 
     def github_credentials(self, row: Record) -> GitHubBinding:
         data = json.loads(
@@ -443,15 +658,12 @@ class Accounts:
                     (cursor, account["id"], account["credentials"]),
                 )
                 return
-            inserted = (
-                await db.execute(
-                    """INSERT INTO @github_messages (channel_id, account_id, message_id, payload)
-                   SELECT id, app_id, ?, ? FROM @github_accounts WHERE id = ? AND credentials = ? ON CONFLICT DO NOTHING""",
-                    (message.id, message.model_dump_json(), account["id"], account["credentials"]),
-                )
-            ).rowcount
-            if inserted:
-                await enqueue(db, account["workspace_id"], account["app_id"], message)
+            current = await db.execute(
+                "SELECT id FROM @github_accounts WHERE id = ? AND app_id = ? AND credentials = ? FOR SHARE",
+                (account["id"], account["app_id"], account["credentials"]),
+            )
+            if current.first() is not None:
+                await self._receive_message(db, account, message, None)
 
     def connector_credentials(self, account: Record) -> dict[str, str]:
         return json.loads(
@@ -473,7 +685,7 @@ class Accounts:
         *,
         lease: Lease | None = None,
     ) -> None:
-        channel_id, account_id = account["id"], account["app_id"]
+        channel_id = account["id"]
         async with self.transaction() as db:
             if lease is not None and (lease.channel_id != account["id"] or not await lease.owns(db)):
                 raise ChannelError("The channel listener no longer owns the account.", retryable=True)
@@ -500,14 +712,6 @@ class Accounts:
                         f"{channel_id}:{message.id}",
                         json.dumps(context).encode(),
                     )
-                inserted = (
-                    await db.execute(
-                        "INSERT INTO @connector_messages (channel_id, account_id, message_id, payload, context) "
-                        "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                        (channel_id, account_id, message.id, message.model_dump_json(), private),
-                    )
-                ).rowcount
-                if inserted:
-                    await enqueue(db, account["workspace_id"], account_id, message)
+                await self._receive_message(db, account, message, private)
             if cursor is not None:
                 await db.execute("UPDATE @connector_accounts SET cursor = ? WHERE id = ?", (cursor, channel_id))

@@ -426,6 +426,20 @@ class QQEmbed(BaseModel, extra="forbid"):
 type QQRichContent = QQMedia | QQMarkdown | QQArk | QQEmbed
 
 
+def outbound_text(text: str | None, rich: QQRichContent | None) -> str:
+    if rich is None:
+        return text or ""
+    if text:
+        if isinstance(rich, QQMedia) and rich.path:
+            text = text.replace(rich.path, "[attachment]")
+        return re.sub(r"https?://\S+", "[link]", text, flags=re.IGNORECASE)
+    if isinstance(rich, QQMedia):
+        kind = "voice" if rich.kind == "audio" else rich.kind
+    else:
+        kind = "markdown" if isinstance(rich, QQMarkdown) else "card"
+    return f"[QQ {kind}]"
+
+
 class QQReply(BaseModel, extra="forbid"):
     text: ReplyText | None = None
     rich: QQRichContent | None = None

@@ -42,7 +42,7 @@ from a13n_channels.channels.qq import (
     QQRejected,
     QQSecret,
 )
-from a13n_channels.channels.qq_content import QQReply, QQRichContent, validate_rich
+from a13n_channels.channels.qq_content import QQReply, QQRichContent, outbound_text, validate_rich
 from a13n_channels.channels.qq_pairing import LoginId, QQScan, QQScanCredentials, QQScans, QQScanSave, QQScanStatus
 from a13n_channels.channels.registry import ADAPTERS
 from a13n_channels.channels.weixin import (
@@ -58,10 +58,17 @@ from a13n_channels.channels.weixin import (
     start_pairing,
 )
 from a13n_channels.connector_accounts import ConnectorDescription, ConnectorInput, save_account
+from a13n_channels.conversations import (
+    ConversationList,
+    ConversationTranscript,
+    conversation_messages,
+    decode_conversation_cursor,
+    list_conversations,
+)
 from a13n_channels.database import APP_ID, Record, database
 from a13n_channels.delivery import DELIVERY_SWEEP_TIMEOUT, Deliveries
 from a13n_channels.listeners import CLOSE_MARGIN_SECONDS, LEASE_SECONDS, RENEW_SECONDS, Lease, Listener
-from a13n_channels.messages import ChannelMessage, TextReply, message_table
+from a13n_channels.messages import ChannelMessage, TextReply, message_from_row
 from a13n_channels.routing import RouteInput
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY, ChannelToolFactory
 
@@ -299,19 +306,30 @@ class ChannelsRuntime:
         if account["platform"] == "qq":
             credentials = self.store.credentials(account)
             source = await self.store.query(
-                """UPDATE @qq_messages SET reply_sequence = reply_sequence + 1
-                   WHERE channel_id = ? AND account_id = ? AND message_id = ? RETURNING payload, reply_sequence""",
+                """WITH source AS (
+                       SELECT * FROM @channel_messages
+                       WHERE workspace_id = ? AND channel_id = ? AND account_id = ?
+                         AND direction = 'incoming' AND external_message_id = ?
+                       FOR KEY SHARE
+                   ), claim AS (
+                       INSERT INTO @channel_message_contexts AS current (message_id, reply_sequence)
+                       SELECT id, 1 FROM source
+                       ON CONFLICT (message_id) DO UPDATE SET reply_sequence = current.reply_sequence + 1
+                       RETURNING message_id, context, reply_sequence
+                   )
+                   SELECT source.*, claim.context, claim.reply_sequence FROM source JOIN claim ON source.id = claim.message_id""",
+                account["workspace_id"],
                 channel_id,
                 credentials.app_id,
                 message_id,
             )
             if not source:
                 raise not_found("qq_message", message_id)
-            stored = json.loads(source[0]["payload"])
-            incoming = ChannelMessage.model_validate(stored)
+            stored = source[0]
+            incoming = message_from_row(stored)
             event_reply_id = None
-            if stored.get("qq_context"):
-                context = self.store.qq_message_context(account, message_id, stored["qq_context"])
+            if stored["context"]:
+                context = self.store.qq_message_context(account, message_id, stored["context"])
                 event_reply_id = context["event_reply_id"]
             connection = QQConnection(self.http, channel_id, credentials)
             try:
@@ -346,10 +364,13 @@ class ChannelsRuntime:
 
         if account["platform"] in ADAPTERS:
             rows = await self.store.query(
-                """SELECT message.payload, message.context FROM @connector_messages AS message
+                """SELECT message.*, private.context FROM @channel_messages AS message
                    JOIN @connector_accounts AS account ON account.id = message.channel_id
-                   WHERE message.channel_id = ? AND message.account_id = ? AND message.message_id = ?
-                   AND account.credentials = ?""",
+                       AND account.workspace_id = message.workspace_id AND account.app_id = message.account_id
+                   LEFT JOIN @channel_message_contexts private ON private.message_id = message.id
+                   WHERE message.workspace_id = ? AND message.channel_id = ? AND message.account_id = ?
+                     AND message.direction = 'incoming' AND message.external_message_id = ? AND account.credentials = ?""",
+                account["workspace_id"],
                 channel_id,
                 account["app_id"],
                 message_id,
@@ -378,7 +399,7 @@ class ChannelsRuntime:
                 connection = listener_connection or adapter.connect(
                     self.http, channel_id, account["app_id"], self.store.connector_credentials(account)
                 )
-                message = ChannelMessage.model_validate_json(rows[0]["payload"])
+                message = message_from_row(rows[0])
                 if isinstance(connection, MQTTConnection):
                     return await connection.reply(message, text, context, reply_topic=mqtt_reply_topic)
                 return await connection.reply(message, text, context)
@@ -388,16 +409,10 @@ class ChannelsRuntime:
                 raise ServiceError("unavailable", "The connector did not confirm delivery.") from None
 
         if account["platform"] in {"github", "github_app"}:
-            rows = await self.store.query(
-                "SELECT payload FROM @github_messages WHERE channel_id = ? AND account_id = ? AND message_id = ?",
-                channel_id,
-                account["app_id"],
-                message_id,
-            )
-            if not rows:
+            incoming = await self.store.source_message(account, message_id)
+            if incoming is None:
                 raise not_found("github_message", message_id)
             binding = self.store.github_credentials(account)
-            incoming = ChannelMessage.model_validate_json(rows[0]["payload"])
             try:
                 return await GitHubConnection(self.http, channel_id, binding).reply(incoming, text)
             except httpx.HTTPStatusError as error:
@@ -409,23 +424,18 @@ class ChannelsRuntime:
             except (httpx.HTTPError, jwt.PyJWTError, ValueError, KeyError, TypeError):
                 raise ServiceError("unavailable", "GitHub did not confirm the comment.") from None
 
-        source = await self.store.query(
-            "SELECT payload, context FROM @weixin_messages WHERE channel_id = ? AND account_id = ? AND message_id = ?",
-            channel_id,
-            account["app_id"],
-            message_id,
-        )
+        source = await self.store.source_row(account, message_id, private=True)
         if not source:
             raise not_found("weixin_message", message_id)
-        if not account["credentials"] or not source[0]["context"]:
+        if not account["credentials"] or not source["context"]:
             raise ServiceError("invalid_argument", "Pair the bot and choose a message with a reply context.")
-        incoming = ChannelMessage.model_validate_json(source[0]["payload"])
+        incoming = message_from_row(source)
         context = self.store.unseal(
             account["organization_id"],
             "channels.weixin_messages",
             "context",
             f"{channel_id}:{incoming.id}",
-            source[0]["context"],
+            source["context"],
         ).decode()
         connection = WeixinConnection(self.http, channel_id, self.store.weixin_credentials(account))
         try:
@@ -525,6 +535,31 @@ def definition() -> AppDefinition:
             raise not_found("channel", channel_id)
         return body
 
+    @router.get("/conversations", name="list_channel_conversations")
+    async def list_channel_conversations(
+        workspace_id: WorkspaceId,
+        limit: Annotated[int, Query(ge=1, le=200)] = 100,
+        cursor: Annotated[str | None, Query(max_length=256)] = None,
+    ) -> ConversationList:
+        before = decode_conversation_cursor(cursor)
+        if channels is None:
+            return ConversationList(configured=False, conversations=[])
+        return await list_conversations(channels.store, workspace_id, limit, before)
+
+    @router.get("/conversations/messages", name="list_conversation_messages")
+    async def list_conversation_messages(
+        workspace_id: WorkspaceId,
+        channel_id: ChannelId,
+        kind: Annotated[str, Query(min_length=1, max_length=32)],
+        conversation_id: Annotated[str, Query(min_length=1, max_length=512)],
+        limit: Annotated[int, Query(ge=1, le=200)] = 100,
+        before: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+        account_id: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
+    ) -> ConversationTranscript:
+        return await conversation_messages(
+            require_channels().store, workspace_id, channel_id, kind, conversation_id, limit, before, account_id
+        )
+
     @router.post("/connectors/{platform}/accounts", status_code=201)
     async def add_connector(
         platform: str, body: ConnectorInput, runtime: CurrentRuntime, actor: Actor, workspace_id: WorkspaceId
@@ -619,18 +654,14 @@ def definition() -> AppDefinition:
     @router.get("/route-sources", name="list_route_sources")
     async def route_sources(workspace_id: WorkspaceId, channel_id: ChannelId, kind: str) -> list[dict[str, str]]:
         active = require_channels()
-        accounts = await active.store.query(
-            "SELECT platform, app_id FROM @channel_accounts WHERE workspace_id = ? AND id = ?", workspace_id, channel_id
-        )
-        if not accounts:
-            return []
-        account = accounts[0]
         rows = await active.store.query(
-            f"""SELECT (CAST(payload AS jsonb) ->> 'conversation_id') AS id FROM @{message_table(account["platform"])}
-                WHERE channel_id = ? AND account_id = ? AND (CAST(payload AS jsonb) ->> 'kind') = ?
-                GROUP BY id ORDER BY max(sequence) DESC LIMIT 100""",
+            """SELECT conversation.conversation_id AS id FROM @channel_conversations conversation
+               JOIN @channel_accounts ON channel_accounts.id = conversation.channel_id
+                AND channel_accounts.app_id = conversation.account_id AND channel_accounts.workspace_id = conversation.workspace_id
+               WHERE conversation.workspace_id = ? AND conversation.channel_id = ? AND conversation.kind = ?
+               ORDER BY conversation.latest_sequence DESC LIMIT 100""",
+            workspace_id,
             channel_id,
-            account["app_id"],
             kind,
         )
         return [{"id": row["id"]} for row in rows]
@@ -1034,15 +1065,16 @@ def definition() -> AppDefinition:
     async def messages(channel_id: ChannelId, workspace_id: WorkspaceId) -> list[ChannelMessage]:
         active = require_channels()
         rows = await active.store.query(
-            """SELECT payload FROM @qq_accounts LEFT JOIN @qq_messages
-                 ON @qq_accounts.id = @qq_messages.channel_id AND @qq_accounts.app_id = @qq_messages.account_id
-               WHERE @qq_accounts.id = ? AND workspace_id = ? ORDER BY @qq_messages.sequence DESC LIMIT 50""",
+            """SELECT message.* FROM @qq_accounts account LEFT JOIN @channel_messages message
+                 ON account.id = message.channel_id AND account.app_id = message.account_id
+                AND account.workspace_id = message.workspace_id AND message.direction = 'incoming'
+               WHERE account.id = ? AND account.workspace_id = ? ORDER BY message.sequence DESC LIMIT 50""",
             channel_id,
             workspace_id,
         )
         if not rows:
             raise not_found("qq_channel", channel_id)
-        return [ChannelMessage.model_validate_json(row["payload"]) for row in rows if row["payload"] is not None]
+        return [message_from_row(row) for row in rows if row["id"] is not None]
 
     @router.post("/qq/accounts/{channel_id}/reply", name="reply_to_qq_message")
     async def reply(
@@ -1063,7 +1095,19 @@ def definition() -> AppDefinition:
         )
         if not rows:
             raise not_found("qq_channel", channel_id)
-        return {"message_id": await active.send_reply(rows[0], message_id, body.text, rich=body.rich)}
+        account = rows[0]
+        source = await active.store.source_message(account, message_id)
+        sent = await active.send_reply(account, message_id, body.text, rich=body.rich)
+        if source is not None:
+            await active.store.record_outbound(
+                account,
+                source.kind,
+                source.conversation_id,
+                outbound_text(body.text, body.rich),
+                sent,
+                reply_to_message_id=source.id,
+            )
+        return {"message_id": sent}
 
     async def weixin_account(active: ChannelsRuntime, channel_id: str, workspace_id: str) -> Record:
         rows = await active.store.query(
@@ -1273,11 +1317,13 @@ def definition() -> AppDefinition:
         active = require_channels()
         account = await weixin_account(active, channel_id, workspace_id)
         rows = await active.store.query(
-            "SELECT payload FROM @weixin_messages WHERE channel_id = ? AND account_id = ? ORDER BY sequence DESC LIMIT 50",
+            """SELECT * FROM @channel_messages WHERE workspace_id = ? AND channel_id = ? AND account_id = ?
+                 AND direction = 'incoming' ORDER BY sequence DESC LIMIT 50""",
+            workspace_id,
             channel_id,
             account["bot_id"],
         )
-        return [ChannelMessage.model_validate_json(row["payload"]) for row in rows]
+        return [message_from_row(row) for row in rows]
 
     @router.post("/weixin/accounts/{channel_id}/reply", name="reply_to_weixin_message")
     async def reply_weixin(
@@ -1291,7 +1337,13 @@ def definition() -> AppDefinition:
         await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
         account = await weixin_account(active, channel_id, workspace_id)
-        return {"message_id": await active.send_reply(account, message_id, body.text)}
+        source = await active.store.source_message(account, message_id)
+        sent = await active.send_reply(account, message_id, body.text)
+        if source is not None:
+            await active.store.record_outbound(
+                account, source.kind, source.conversation_id, body.text, sent, reply_to_message_id=source.id
+            )
+        return {"message_id": sent}
 
     @router.post("/{platform}/accounts", status_code=201)
     async def add_github(

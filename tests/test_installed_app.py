@@ -13,7 +13,8 @@ def test_entry_point_discovery_and_packaged_frontend():
     frontend = discovered.definition.frontend
     assert frontend is not None and frontend.bridge == 1
     root = resources.files(frontend.package).joinpath(frontend.directory)
-    script = root.joinpath(frontend.entry).read_text()
+    script = root.joinpath(frontend.entry).read_text(encoding="utf-8")
     assert "@a13n/console" in script
     assert "createRoot" not in script and "react/jsx-runtime" not in script
-    assert root.joinpath("index.css").read_text()
+    assert "/conversations/messages?" in script and "Load earlier messages" in script
+    assert ".a13n-chat-bubble" in root.joinpath("index.css").read_text(encoding="utf-8")

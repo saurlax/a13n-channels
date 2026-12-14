@@ -79,8 +79,10 @@ def test_connector_uses_shared_accounts_ingestion_and_reply(channel_storage, mon
             lease = Lease.new(view.id)
             assert await store.acquire_listener(lease)
             await runtime._listen(account, lease)
-            (message,) = await store.query("SELECT * FROM @connector_messages")
-            assert "private-token" not in message["payload"] and "private-token" not in message["context"]
+            (message,) = await store.query("SELECT * FROM @channel_messages")
+            (private,) = await store.query("SELECT * FROM @channel_message_contexts")
+            assert "private-token" not in str(message) and "private-token" not in private["context"]
+            assert private["message_id"] == message["id"]
             (delivery,) = await store.query("SELECT message_id FROM @channel_deliveries")
             assert delivery["message_id"] == "test"
             (cursor,) = await store.query("SELECT cursor FROM @connector_accounts")
@@ -111,7 +113,9 @@ def test_connector_uses_shared_accounts_ingestion_and_reply(channel_storage, mon
                 await runtime.send_reply(account, "test", "Stale reply")
             assert len(replies) == 1
             await store.query("DELETE FROM @connector_accounts WHERE id = ?", view.id)
-            assert not await store.query("SELECT 1 FROM @connector_messages")
+            assert not await store.query("SELECT 1 FROM @channel_messages")
+            assert not await store.query("SELECT 1 FROM @channel_message_contexts")
+            assert not await store.query("SELECT 1 FROM @channel_conversations")
             assert not await store.query("SELECT 1 FROM @channel_deliveries")
 
     asyncio.run(exercise())

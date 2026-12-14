@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 import httpx
 
 from a13n_channels.channels.adapter import Adapter, ChannelError, Configuration, CredentialField, Ingest
-from a13n_channels.messages import ChannelMessage
+from a13n_channels.messages import ChannelMessage, conversation_title
 
 _API = "https://api.telegram.org"
 _TOKEN = re.compile(r"[0-9]{1,16}:[A-Za-z0-9_-]{1,128}")
@@ -186,6 +186,12 @@ class TelegramConnection:
             return None
 
         kind = "private" if chat["type"] == "private" else "group"
+        names = (chat.get("title"),)
+        if kind == "private":
+            full_name = " ".join(
+                part.strip() for part in (chat.get("first_name"), chat.get("last_name")) if isinstance(part, str)
+            )
+            names = (full_name, chat.get("username"), sender.get("first_name"), sender.get("username"))
         conversation = str(chat_id)
         context = {"chat_id": conversation, "message_id": str(message_id)}
         if value.get("is_topic_message") is True:
@@ -206,6 +212,7 @@ class TelegramConnection:
             text=text,
             timestamp=datetime.fromtimestamp(date, UTC).isoformat(),
             bot_mentioned=_addresses_bot(value, text, entities, bot_id, username),
+            structured=conversation_title(*names),
         ), context
 
     async def listen(self, cursor: str, ingest: Ingest, status: Callable[[str], None]) -> None:

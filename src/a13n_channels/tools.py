@@ -4,6 +4,7 @@ import asyncio
 import json
 import posixpath
 from contextlib import aclosing
+from datetime import UTC
 from hashlib import sha256
 from typing import TYPE_CHECKING, Annotated
 
@@ -32,9 +33,10 @@ from a13n_channels.channels.qq_content import (
     QQRichContent,
     image_type,
     open_attachment,
+    outbound_text,
     validate_rich,
 )
-from a13n_channels.messages import ChannelMessage, ReplyText, message_table
+from a13n_channels.messages import ReplyText, message_from_row
 from a13n_channels.replies import needs_listener
 from a13n_channels.routing import select_route
 
@@ -117,47 +119,37 @@ async def active_run(session, ctx: RunContext[AgentContext]):
 
 
 async def read_messages(store, account, kind: str, conversation_id: str, limit: int, before_id: str | None = None):
-    table = message_table(account["platform"])
     rows = await store.query(
-        f"""SELECT payload FROM @{table} WHERE channel_id = ? AND account_id = ?
-            AND (CAST(payload AS jsonb) ->> 'kind') = ? AND (CAST(payload AS jsonb) ->> 'conversation_id') = ?
-            AND (CAST(? AS text) IS NULL OR sequence < (
-                SELECT sequence FROM @{table} WHERE channel_id = ? AND account_id = ? AND message_id = ?
-                AND (CAST(payload AS jsonb) ->> 'kind') = ? AND (CAST(payload AS jsonb) ->> 'conversation_id') = ?
+        """SELECT message.* FROM @channel_messages message
+            WHERE message.workspace_id = ? AND message.channel_id = ? AND message.account_id = ?
+            AND message.direction = 'incoming' AND message.kind = ? AND message.conversation_id = ?
+            AND (CAST(? AS text) IS NULL OR message.sequence < (
+                SELECT anchor.sequence FROM @channel_messages anchor
+                WHERE anchor.workspace_id = message.workspace_id AND anchor.channel_id = message.channel_id
+                  AND anchor.account_id = message.account_id AND anchor.kind = message.kind
+                  AND anchor.conversation_id = message.conversation_id AND anchor.direction = 'incoming'
+                  AND anchor.external_message_id = ?
             ))
-            ORDER BY sequence DESC LIMIT ?""",
+            ORDER BY message.sequence DESC LIMIT ?""",
+        account["workspace_id"],
         account["id"],
         account["app_id"],
         kind,
         conversation_id,
         before_id,
-        account["id"],
-        account["app_id"],
         before_id,
-        kind,
-        conversation_id,
         limit,
     )
     return [
-        message.model_copy(update={"text": message.text[:4000]}).model_dump()
-        for message in (ChannelMessage.model_validate_json(row["payload"]) for row in rows)
+        message.model_copy(update={"text": message.text[:4000]}).model_dump() for message in map(message_from_row, rows)
     ]
 
 
 async def history_message(store, account, kind: str, conversation_id: str, message_id: str) -> dict:
-    rows = await store.query(
-        f"""SELECT payload FROM @{message_table(account["platform"])}
-           WHERE channel_id = ? AND account_id = ? AND message_id = ?
-             AND (CAST(payload AS jsonb) ->> 'kind') = ? AND (CAST(payload AS jsonb) ->> 'conversation_id') = ?""",
-        account["id"],
-        account["app_id"],
-        message_id,
-        kind,
-        conversation_id,
-    )
-    if not rows:
+    message = await store.source_message(account, message_id)
+    if message is None or (message.kind, message.conversation_id) != (kind, conversation_id):
         raise ModelRetry("Choose a message from the selected conversation's history.")
-    return json.loads(rows[0]["payload"])
+    return message.model_dump()
 
 
 class _AttachmentTooLarge(Exception):
@@ -176,11 +168,13 @@ async def read_qq_attachment(
 ) -> ToolReturn | dict:
     if account["platform"] != "qq":
         raise ModelRetry("Attachment reads are available for QQ.")
-    payload = await history_message(store, account, kind, conversation_id, message_id)
-    attachments = payload.get("attachments", [])
-    if not 1 <= index <= len(attachments) or not payload.get("qq_context"):
+    source = await store.source_row(account, message_id, private=True)
+    if source is None or (source["kind"], source["conversation_id"]) != (kind, conversation_id):
+        raise ModelRetry("Choose a message from the selected conversation's history.")
+    attachments = message_from_row(source).attachments
+    if not 1 <= index <= len(attachments) or not source["context"]:
         raise ModelRetry("Choose an attachment index from channel history.")
-    metadata = attachments[index - 1]
+    metadata = attachments[index - 1].model_dump(exclude_none=True)
     inline_image = save_path is None and metadata["kind"] in {"image", "sticker"}
     if not inline_image and save_path is None:
         raise ModelRetry("Supply an absolute Agent Environment save_path for this attachment.")
@@ -203,7 +197,7 @@ async def read_qq_attachment(
                 if error.code not in {"environment_permission_denied", "environment_unsupported"}:
                     return {"status": "failed", **path_field, "error": error.safe_projection()}
     try:
-        context = store.qq_message_context(account, message_id, payload["qq_context"])
+        context = store.qq_message_context(account, message_id, source["context"])
         url = context["urls"][index - 1]
         async with (
             asyncio.timeout(ATTACHMENT_TIMEOUT_SECONDS),
@@ -352,7 +346,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
             except ServiceError as error:
                 raise ModelRetry(error.message) from None
         rows = await active.store.query(
-            """SELECT id, name, app_id, organization_id, app_secret, intents, platform
+            """SELECT id, name, app_id, organization_id, workspace_id, app_secret, intents, platform
                FROM @channel_accounts WHERE workspace_id = ? AND organization_id = ? AND app_id IS NOT NULL
                ORDER BY name, id""",
             scope.workspace_id,
@@ -377,16 +371,22 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
         """List recent conversations for an allowed channel. Use the returned kind and conversation ID to read messages."""
         active, account = await self.account(ctx, channel_id)
         rows = await active.store.query(
-            f"""SELECT (CAST(payload AS jsonb) ->> 'kind') AS kind,
-                       (CAST(payload AS jsonb) ->> 'conversation_id') AS conversation_id,
-                       max((CAST(payload AS jsonb) ->> 'timestamp')) AS latest_at
-                FROM @{message_table(account["platform"])} WHERE channel_id = ? AND account_id = ?
-                GROUP BY kind, conversation_id ORDER BY max(sequence) DESC LIMIT ?""",
+            """SELECT kind, conversation_id, latest_sent_at
+                FROM @channel_conversations WHERE workspace_id = ? AND channel_id = ? AND account_id = ?
+                ORDER BY latest_sequence DESC LIMIT ?""",
+            account["workspace_id"],
             account["id"],
             account["app_id"],
             limit,
         )
-        return [dict(row) for row in rows]
+        return [
+            {
+                "kind": row["kind"],
+                "conversation_id": row["conversation_id"],
+                "latest_at": row["latest_sent_at"].astimezone(UTC).isoformat(),
+            }
+            for row in rows
+        ]
 
     async def channel_read_messages(
         self,
@@ -411,8 +411,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
     ) -> dict:
         """Read the full stored text, structure, and attachment metadata for one message."""
         active, account = await self.account(ctx, channel_id)
-        payload = await history_message(active.store, account, kind, conversation_id, message_id)
-        return ChannelMessage.model_validate(payload).model_dump()
+        return await history_message(active.store, account, kind, conversation_id, message_id)
 
     async def channel_read_attachment(
         self,
@@ -458,6 +457,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
             return {"status": "rejected", "message": str(error)}
         except (httpx.RequestError, ValueError, KeyError, TypeError):
             return {"status": "unknown"}
+        await active.store.record_outbound(account, kind, conversation_id, outbound_text(text, rich), message_id)
         return {"status": "sent", "message_id": message_id}
 
 
@@ -538,16 +538,9 @@ class ChannelTools(AbstractHarnessPlugin):
         account = (await active._enabled_accounts()).get(job["channel_id"])
         if account is None or account["workspace_id"] != workspace_id or account["app_id"] != job["account_id"]:
             raise ModelRetry("The channel account is unavailable.")
-        platform = account["platform"]
-        rows = await active.store.query(
-            f"SELECT payload FROM @{message_table(platform)} WHERE channel_id = ? AND account_id = ? AND message_id = ?",
-            job["channel_id"],
-            job["account_id"],
-            job["message_id"],
-        )
-        if not rows:
+        message = await active.store.source_message(account, job["message_id"])
+        if message is None:
             raise ModelRetry("The source message is unavailable.")
-        message = ChannelMessage.model_validate_json(rows[0]["payload"])
         route = select_route(
             await active.store.routes(workspace_id),
             message.channel_id,
@@ -619,10 +612,9 @@ class ChannelTools(AbstractHarnessPlugin):
         from that conversation as source_message_id.
         """
         active, account, job = await self.source(ctx, source_message_id or message_id)
-        payload = await history_message(
+        return await history_message(
             active.store, account, job["kind"], job["conversation_id"], message_id or job["message_id"]
         )
-        return ChannelMessage.model_validate(payload).model_dump()
 
     async def channel_send_message(
         self,
@@ -725,10 +717,5 @@ class ChannelTools(AbstractHarnessPlugin):
                 call_id,
             )
             return {"status": status, "message": error.message}
-        await active.store.query(
-            "UPDATE @channel_sends SET status = 'sent', message_id = ? WHERE delivery_id = ? AND call_id = ?",
-            sent,
-            job["id"],
-            call_id,
-        )
+        await active.store.finish_send(account, job["id"], call_id, "sent", sent, outbound_text(text, rich))
         return {"status": "sent", "message_id": sent}

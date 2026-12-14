@@ -80,6 +80,7 @@ make install HOST_PYTHON=/absolute/path/to/service/.venv/bin/python
 1. [Configure Channels and restart Service](docs/channels.md#configure-service).
 2. In Console, enable **Channels** under **Settings → Organization → App plugins**, then [connect an account](docs/channels.md#connect-a-channel) in **Apps → Channels**.
 3. Under **Delivery routes**, select a published Agent and a message source. Enable the route and send a test message.
+4. Under **Messages**, open the conversation to see incoming messages and replies confirmed by the platform.
 
 Routed runs can read and reply in the source conversation. Add the **Channels** plugin to an Agent to [read history across allowed channel accounts](docs/channels.md#read-across-channels).
 

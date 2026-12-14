@@ -101,10 +101,10 @@ def test_stream_consumes_text_and_acknowledges_after_ingest():
     operations = []
     socket = Socket(
         [
-            frame(TOPIC, message(), message_id="group-ack"),
+            frame(TOPIC, message(conversationTitle="Operations"), message_id="group-ack"),
             frame(
                 TOPIC,
-                message(msgId="private==", conversationType="1", isInAtList=False, createAt=None),
+                message(msgId="private==", conversationType="1", senderNick="Taylor", isInAtList=False, createAt=None),
                 message_id="private-ack",
             ),
             frame(TOPIC, message(senderId="bot"), message_id="self-ack"),
@@ -133,6 +133,7 @@ def test_stream_consumes_text_and_acknowledges_after_ingest():
         "bot_mentioned": True,
     }
     assert SESSION not in group.model_dump_json()
+    assert group.structured == {"conversation_name": "Operations"}
     assert context == {"session_webhook": WEBHOOK, "expires_at_ms": str(EXPIRES)}
     assert operations[1][1] == {
         "code": 200,
@@ -142,6 +143,7 @@ def test_stream_consumes_text_and_acknowledges_after_ingest():
     }
     direct, _ = operations[2][1]
     assert direct.kind == "private" and direct.bot_mentioned is False and direct.timestamp == group.timestamp
+    assert direct.structured == {"conversation_name": "Taylor"}
     assert json.loads(operations[-1][1]["data"]) == {"opaque": "challenge"}
 
 

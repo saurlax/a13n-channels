@@ -114,7 +114,7 @@ def test_workspace_rules_use_most_specific_match_even_when_disabled(channel_stor
             )
         await store.receive(incoming("blocked"), "credentials")
         assert await store.query("SELECT * FROM @channel_deliveries") == []
-        assert len(await store.query("SELECT * FROM @qq_messages")) == 1
+        assert len(await store.query("SELECT * FROM @channel_messages WHERE direction = 'incoming'")) == 1
 
     asyncio.run(exercise())
 
@@ -212,8 +212,8 @@ def test_qq_mention_reaches_model_in_channel_source(
             "bot_mentioned": mentioned,
         }
         assert message == f"sender: {text}"
-        stored = (await store.query("SELECT payload FROM @qq_messages"))[0]["payload"]
-        assert json.loads(stored)["structured"]["native_reference_id"] == "native-quote-id"
+        stored = (await store.query("SELECT structured FROM @channel_messages"))[0]["structured"]
+        assert json.loads(stored)["native_reference_id"] == "native-quote-id"
 
     asyncio.run(exercise())
 
@@ -838,7 +838,7 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_sto
         )
         assert await store.receive(source_message, "credentials")
         assert not await store.receive(source_message, "credentials")
-        assert "rkey=private" not in (await store.query("SELECT payload FROM @qq_messages"))[0]["payload"]
+        assert "rkey=private" not in str((await store.query("SELECT * FROM @channel_messages"))[0])
         await store.receive(incoming("other-chat", "other"), "credentials")
         await store.query("UPDATE @channel_deliveries SET tool_key = 'channels-trusted' WHERE message_id = 'source'")
         authority = {
@@ -945,6 +945,13 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_sto
         assert sent[-1] == ("source", None, {"rich": photo, "data": png, "reference_id": "native-source"})
         assert reads == ["/agent/photo.png"]
         assert not await store.query("SELECT text FROM @channel_sends WHERE text LIKE '%photo.png%'")
+        outbound = await store.query(
+            "SELECT text, external_message_id, reply_to_message_id FROM @channel_messages WHERE direction = 'outgoing' ORDER BY sequence"
+        )
+        assert [tuple(row.values()) for row in outbound] == [
+            ("reply", "platform-message", "source"),
+            ("[QQ image]", "platform-message", "source"),
+        ]
         ctx.tool_call_id = "call"
         await store.query("UPDATE @channel_deliveries SET tool_key = 'channels-second' WHERE message_id = 'other-chat'")
         keys["steered-entry"] = "channels-second"
@@ -1091,6 +1098,16 @@ def test_workspace_channel_tools_share_the_account_allowlist_for_reads_and_sched
             ("/v2/users/unseen-recipient/messages", {"content": "alert", "msg_type": 0}),
             ("/v2/groups/group-id/messages", {"content": "alert", "msg_type": 0}),
         ]
+        assert [
+            tuple(row.values())
+            for row in await store.query(
+                """SELECT channel_id, kind, conversation_id, text, external_message_id, reply_to_message_id
+                   FROM @channel_messages WHERE direction = 'outgoing' ORDER BY sequence"""
+            )
+        ] == [
+            ("channel", "private", "unseen-recipient", "alert", "sent-qq", None),
+            ("another", "group", "group-id", "alert", "sent-qq", None),
+        ]
         organization.settings = {}
         with pytest.raises(ModelRetry, match="unavailable"):
             await all_channels.channel_list_accounts(ctx)
@@ -1230,6 +1247,10 @@ def test_terminal_run_notifies_only_its_trigger_once(
         assert [
             tuple(row.values()) for row in await store.query("SELECT status, text, message_id FROM @channel_sends")
         ] == [(outcome, text, None if send_error else "receipt")]
+        outbound = await store.query(
+            "SELECT text, reply_to_message_id, external_message_id FROM @channel_messages WHERE direction = 'outgoing'"
+        )
+        assert [tuple(row.values()) for row in outbound] == ([] if send_error else [(text, "trigger", "receipt")])
         assert [
             tuple(row.values())
             for row in await store.query("SELECT status, error FROM @channel_deliveries ORDER BY message_id")
@@ -1392,5 +1413,6 @@ def test_listener_takeover_keeps_an_unacknowledged_reply_from_being_sent_twice(c
         async with asyncio.timeout(5):
             assert await queued == {"status": "unknown"}
             assert await replies.request(job, "call-id", "hello", account, "run", "attempt") == {"status": "unknown"}
+        assert not await store.query("SELECT id FROM @channel_messages WHERE direction = 'outgoing'")
 
     asyncio.run(exercise())

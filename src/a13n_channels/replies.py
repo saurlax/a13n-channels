@@ -17,7 +17,7 @@ from a13n_channels.accounts import Accounts
 from a13n_channels.channels.registry import ADAPTERS
 from a13n_channels.database import APP_ID, Record
 from a13n_channels.listeners import Lease
-from a13n_channels.messages import ChannelMessage
+from a13n_channels.messages import message_from_row
 from a13n_channels.routing import select_route
 
 log = logging.getLogger(__name__)
@@ -116,6 +116,7 @@ class Replies:
     async def next_reply(self, account: Record) -> Record | None:
         rows = await self.store.query(
             """SELECT send.*, delivery.message_id AS source_message_id, delivery.binding_id,
+                      delivery.kind, delivery.conversation_id,
                       delivery.agent_id, delivery.status AS delivery_status
                FROM @channel_sends send JOIN @channel_deliveries delivery ON delivery.id = send.delivery_id
                WHERE delivery.channel_id = ? AND delivery.account_id = ? AND delivery.workspace_id = ?
@@ -152,7 +153,7 @@ class Replies:
             raise ServiceError("invalid_argument", "The channel credentials changed.")
         scope = WorkspaceScope(account["organization_id"], account["workspace_id"])
         rows = await self.store.query(
-            """SELECT message.payload FROM @connector_messages message
+            """SELECT message.* FROM @channel_messages message
                JOIN @connector_accounts account ON account.id = message.channel_id
                JOIN workspaces workspace ON workspace.id = account.workspace_id
                JOIN organizations organization ON organization.id = workspace.organization_id
@@ -160,7 +161,8 @@ class Replies:
                  AND account.workspace_id = ? AND account.organization_id = organization.id
                  AND workspace.archived_at IS NULL
                  AND organization.settings #> '{app_plugins,enabled}' @> jsonb_build_array(CAST(? AS text))
-                 AND message.account_id = account.app_id AND message.message_id = ?""",
+                 AND message.workspace_id = account.workspace_id AND message.account_id = account.app_id
+                 AND message.direction = 'incoming' AND message.external_message_id = ?""",
             account["id"],
             account["app_id"],
             account["generation"],
@@ -170,7 +172,7 @@ class Replies:
         )
         if not rows:
             raise ServiceError("invalid_argument", "The channel account or source message is unavailable.")
-        message = ChannelMessage.model_validate_json(rows[0]["payload"])
+        message = message_from_row(rows[0])
         route = select_route(
             await self.store.routes(scope.workspace_id),
             message.channel_id,
@@ -236,15 +238,15 @@ class Replies:
                 except TimeoutError:
                     status = "unknown"
                     detail = "The channel did not confirm the reply in time."
-                await self.store.query(
-                    """UPDATE @channel_sends SET status = ?, message_id = ?, error = ?
-                       WHERE delivery_id = ? AND call_id = ? AND status = 'sending' AND claim_token = ?""",
-                    status,
-                    message_id,
-                    detail,
+                await self.store.finish_send(
+                    account,
                     reply["delivery_id"],
                     reply["call_id"],
-                    lease.token,
+                    status,
+                    message_id,
+                    reply["text"],
+                    detail=detail,
+                    claim_token=lease.token,
                 )
             except SQLAlchemyError:
                 log.warning("Could not dispatch replies for %s", lease.channel_id)
