@@ -15,6 +15,8 @@ See the [README](../README.md#build-and-install) for prerequisites and installat
 | `make test`                                               | Test the installed plugin                                               |
 | `make install HOST_PYTHON=/path/to/host/.venv/bin/python` | Build and install into a compatible Service environment                 |
 
+Persistence tests use a disposable PostgreSQL database and the packaged App migrations. Set `CHANNELS_TEST_POSTGRES_URL` to a local PostgreSQL URL with permission to create databases. The default is `postgresql+psycopg:///postgres`.
+
 ## Develop the Console frontend
 
 For live frontend development, install this project editable into the prepared host environment with `uv pip install --python /path/to/host/.venv/bin/python -e .`, run `make dev` here, and reload the App page after each build. `make dev` emits the real host-mounted bundle; it does not run a separate React application. Restart Service after Python changes, installation or upgrades. Service versions its frontend URLs by the installed Python distribution version. The Makefile installs the wheel produced by the current build even when older artifacts remain in `dist/`.

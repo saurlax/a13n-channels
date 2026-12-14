@@ -1,13 +1,13 @@
 import asyncio
 import json
 import logging
-import sqlite3
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import httpx
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from a13n_channels.channels import dingtalk
 from a13n_channels.channels.adapter import ChannelError
@@ -150,7 +150,7 @@ def test_stream_reports_persistence_failure_without_acknowledging_success():
     socket = Socket([frame(TOPIC, message())], operations)
 
     async def ingest(_message, *, context):
-        raise sqlite3.OperationalError(context["session_webhook"])
+        raise SQLAlchemyError(context["session_webhook"])
 
     asyncio.run(dingtalk.DingTalkConnection(None, "channel", "app", CONFIG)._consume(socket, ingest))
     assert len(operations) == 1 and operations[0][1]["code"] == 500

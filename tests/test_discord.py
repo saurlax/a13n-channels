@@ -1,10 +1,10 @@
 import asyncio
 import json
-import sqlite3
 from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from a13n_channels.channels import discord
 from a13n_channels.channels.adapter import ChannelError
@@ -155,11 +155,11 @@ def test_missing_heartbeat_ack_keeps_the_last_ingested_sequence(monkeypatch):
                 yield socket
 
             async def ingest(_message):
-                raise sqlite3.OperationalError("busy")
+                raise SQLAlchemyError("busy")
 
             monkeypatch.setattr(discord, "connect", connect)
             monkeypatch.setattr(discord.random, "random", lambda: 0)
-            with pytest.raises(sqlite3.OperationalError):
+            with pytest.raises(SQLAlchemyError):
                 await connection._socket(ingest, lambda _status: None)
             assert connection.session.sequence == 1
 

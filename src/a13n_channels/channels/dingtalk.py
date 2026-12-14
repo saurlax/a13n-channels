@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import sqlite3
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -11,6 +10,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
@@ -225,7 +225,7 @@ class DingTalkConnection:
             message, context = item
             try:
                 await ingest(message, context=context)
-            except (sqlite3.Error, ChannelError):
+            except (SQLAlchemyError, ChannelError):
                 _log.warning("Could not persist a DingTalk message for channel %s", self.channel_id)
                 await socket.send(_ack(ack_id, code=500, message="Internal error", data={"response": None}))
                 return

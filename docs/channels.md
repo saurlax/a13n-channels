@@ -2,14 +2,21 @@
 
 ## Configure Service
 
-Run one Service process in the `all` role for this App's current storage and listener model. Set its state path in the Service settings file and use a persistent volume. Configure the host Service encryption key to protect bot credentials and Weixin reply contexts.
+Channels stores accounts, message history, delivery routes and pending deliveries in Service PostgreSQL. Configure the Service encryption key for bot credentials and private reply data. Run one Service process in the `all` role with a writable listener lock path.
 
 ```toml
 [channels]
-state_path = "/var/lib/a13n-channels/channels.sqlite3"
+listener_lock_path = "/var/lib/a13n-channels/listeners.lock"
 ```
 
-`A13N_CHANNELS__STATE_PATH` can also set the path. The App stores workspace-owned accounts and received messages in SQLite. Keep the database directory and host encryption key across restarts. The lock beside the database ensures one Service process owns its listeners.
+You can also set `A13N_CHANNELS__LISTENER_LOCK_PATH`. The lock coordinates listener ownership. Service applies the Channels schema migrations along with its own migrations when automatic migration is enabled.
+
+### Upgrade from SQLite
+
+1. Stop the old Channels Service process and retain the SQLite file and the existing Service encryption key.
+2. Install the new Channels package and apply the host and App migrations with `a13n-service --config /path/to/service.toml migrate`.
+3. In that Service environment, import the old state with `python -m a13n_channels.import_sqlite --config /path/to/service.toml /var/lib/a13n-channels/channels.sqlite3`. The command imports into empty Channels tables and commits all tables together. Keep the SQLite file as a backup.
+4. Remove `channels.state_path` or `A13N_CHANNELS__STATE_PATH`, configure the listener lock path, and start Service. Keep the original Service key available to open the imported ciphertext.
 
 Restart Service after changing its settings. The source checkout's `make dev` launcher writes a fresh `var/dev/service.toml`, so keep the App settings in the configuration you pass to Service.
 

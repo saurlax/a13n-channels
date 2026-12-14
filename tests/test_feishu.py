@@ -1,11 +1,11 @@
 import asyncio
 import json
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from a13n_channels.channels import feishu
 from a13n_channels.channels.adapter import ChannelError
@@ -91,7 +91,7 @@ def test_protobuf_frame_ack_after_durable_ingest_and_replays_failure():
         async def ingest(message):
             log.append(message.id)
             if fails:
-                raise sqlite3.OperationalError("busy")
+                raise SQLAlchemyError("busy")
 
         socket = Socket()
         payload = json.dumps(message_event()).encode()

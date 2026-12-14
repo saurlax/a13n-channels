@@ -17,7 +17,7 @@ from a13n_channels.channels import qq_pairing
 from a13n_channels.channels.qq_pairing import QQScanSave
 
 
-def test_qq_scan_saves_credentials_only_for_the_initiating_workspace_and_actor(tmp_path, monkeypatch):
+def test_qq_scan_saves_credentials_only_for_the_initiating_workspace_and_actor(tmp_path, monkeypatch, channel_storage):
     tasks = {}
     polls = {}
 
@@ -81,17 +81,18 @@ def test_qq_scan_saves_credentials_only_for_the_initiating_workspace_and_actor(t
 
     monkeypatch.setattr(app, "short_session", lambda _storage: ScopeSession())
     monkeypatch.setattr(app, "workspace_scope", authorize)
-    state = tmp_path / "channels.sqlite3"
-    settings = app.ChannelsSettings(state_path=state)
+    lock = tmp_path / "channels.lock"
+    settings = app.ChannelsSettings(listener_lock_path=lock)
     keys = KeyRing(active_key_id="test", keys={"test": SecretStr(base64.b64encode(b"k" * 32).decode())})
     runtime = SimpleNamespace(
-        storage=object(),
+        storage=channel_storage,
         settings=SimpleNamespace(extensions={"channels": settings}),
         keys=keys,
         tasks=Tasks(),
         plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),
     )
     definition = app.definition()
+    store = app.Accounts(channel_storage, keys)
     endpoints = {route.name: route.endpoint for route in definition.routers[0].routes}
     actor = SimpleNamespace(id="author")
 
@@ -124,7 +125,7 @@ def test_qq_scan_saves_credentials_only_for_the_initiating_workspace_and_actor(t
             saved = await save(result.login_id, QQScanSave(name="Scanned"), runtime, actor, "ws_qq")
             assert saved.app_id == "123456"
             assert "qq-scan-secret" not in response.model_dump_json()
-            assert b"qq-scan-secret" not in state.read_bytes()
+            assert "qq-scan-secret" not in (await store.query("SELECT app_secret FROM @qq_accounts"))[0]["app_secret"]
             listing = await accounts("ws_qq")
             assert listing.qq_scan_available
             assert [(account.name, account.account_id) for account in listing.accounts] == [("Scanned", "123456")]
