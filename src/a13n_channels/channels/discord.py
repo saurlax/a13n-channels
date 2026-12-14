@@ -14,7 +14,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from a13n_channels.channels.adapter import Adapter, ChannelError, Configuration, CredentialField, Ingest
-from a13n_channels.messages import ChannelMessage
+from a13n_channels.messages import ChannelMessage, conversation_title
 
 API = "https://discord.com/api/v10"
 GUILD_MESSAGES = 1 << 9
@@ -145,6 +145,7 @@ def _message(channel_id: str, bot_id: str, data: dict) -> ChannelMessage | None:
         text=text,
         timestamp=data["timestamp"],
         bot_mentioned=mentioned if guild_id else None,
+        structured={} if guild_id else conversation_title(author.get("global_name"), author.get("username")),
     )
 
 

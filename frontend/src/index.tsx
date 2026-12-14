@@ -3,6 +3,7 @@ import {
   useAccess, useApp, useQuery, useQueryClient, useParams, useSearchParams, useTranslation,
 } from "@a13n/console";
 import { ChannelIcon, builtInPlatforms, type Platform } from "./channel-icon";
+import { ConversationPage, MessagesList, messageText } from "./messages";
 import { RoutePage } from "./routes";
 import { ChannelSelect } from "./select";
 import "./app.css";
@@ -729,16 +730,23 @@ function ScopedChannels() {
   const [params] = useSearchParams();
   const { "*": childPath } = useParams();
   const routeKey = childPath?.match(/^routes\/([^/]+)\/?$/)?.[1];
-  const routes = Boolean(routeKey) || params.get("tab") === "routes";
+  const transcript = /^messages\/?$/.test(childPath ?? "");
+  const tab = transcript ? "messages" : routeKey ? "routes" : params.get("tab");
   const base = `/workspace/${app.workspaceId}/apps/${app.appId}/overview`;
   const nav = (
     <nav className="a13n-channel-tabs" aria-label={zh ? "渠道管理" : "Channels views"}>
-      <Link to={base} aria-current={routes ? undefined : "page"}>{zh ? "渠道账号" : "Channel accounts"}</Link>
-      <Link to={`${base}?tab=routes`} aria-current={routes ? "page" : undefined}>{zh ? "投递路由" : "Delivery routes"}</Link>
+      <Link to={base} aria-current={tab === "routes" || tab === "messages" ? undefined : "page"}>{zh ? "渠道账号" : "Channel accounts"}</Link>
+      <Link to={`${base}?tab=routes`} aria-current={tab === "routes" ? "page" : undefined}>{zh ? "投递路由" : "Delivery routes"}</Link>
+      <Link to={`${base}?tab=messages`} aria-current={tab === "messages" ? "page" : undefined}>{messageText(i18n.language).messages}</Link>
     </nav>
   );
   const key = `${app.organizationId}/${app.workspaceId}`;
-  return routes ? <RoutePage key={key} nav={nav} base={base} routeKey={routeKey} /> : <Channels key={key} nav={nav} />;
+  if (tab === "messages") {
+    return transcript
+      ? <ConversationPage key={key} base={base} params={params} language={i18n.language} />
+      : <MessagesList key={key} base={base} nav={nav} language={i18n.language} />;
+  }
+  return tab === "routes" ? <RoutePage key={key} nav={nav} base={base} routeKey={routeKey} /> : <Channels key={key} nav={nav} />;
 }
 
 export default {

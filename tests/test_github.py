@@ -29,7 +29,15 @@ def test_github_bind_poll_and_reply(app):
             }
         body = GitHubBind(name="GitHub", **credentials)
         repo = {"id": 1, "full_name": "owner/repo"}
-        issue = {"id": 2, "number": 42, "pull_request": {}, "created_at": CURSOR, "user": AUTHOR, "body": ""}
+        issue = {
+            "id": 2,
+            "number": 42,
+            "pull_request": {},
+            "created_at": CURSOR,
+            "user": AUTHOR,
+            "body": "",
+            "title": "Update documentation",
+        }
         posted = []
 
         def request(req):
@@ -96,6 +104,7 @@ def test_github_bind_poll_and_reply(app):
                 "owner/repo#42",
                 True,
             )
+            assert message.structured == {"conversation_name": "Update documentation"}
             assert await connection.reply(message, "reply") == "123"
             assert posted == [{"body": "reply"}]
 

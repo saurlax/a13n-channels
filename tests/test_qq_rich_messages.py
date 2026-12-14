@@ -389,24 +389,34 @@ def test_qq_sends_cards_markdown_buttons_guild_images_and_interaction_replies():
 
 def test_read_qq_attachment_creates_parent_and_returns_structured_errors(monkeypatch):
     from contextlib import asynccontextmanager
+    from datetime import datetime
     from types import SimpleNamespace
 
     from a13n_harness.environment.models import EnvironmentError
 
     from a13n_channels import tools
 
-    payload = json.dumps(
-        {
-            "attachments": [{"kind": "file", "media_type": "application/pdf", "filename": "notice.pdf", "size": 5}],
-            "qq_context": "sealed",
-        }
-    )
-
     class FakeStore:
-        async def query(self, _sql, *_args):
-            return [{"payload": payload}]
+        async def source_row(self, account, message_id, *, private):
+            assert private and message_id == "msg-1"
+            return {
+                "external_message_id": message_id,
+                "channel_id": account["id"],
+                "kind": "private",
+                "conversation_id": "room",
+                "sender_id": "sender",
+                "text": "",
+                "sent_at": datetime.fromisoformat(TIME),
+                "bot_mentioned": None,
+                "attachments": json.dumps(
+                    [{"kind": "file", "media_type": "application/pdf", "filename": "notice.pdf", "size": 5}]
+                ),
+                "structured": "{}",
+                "context": "sealed",
+            }
 
-        def qq_message_context(self, _account, _message_id, _context):
+        def qq_message_context(self, _account, _message_id, context):
+            assert context == "sealed"
             return {"urls": ["https://grouptalk.c2c.qq.com/file?rkey=private"]}
 
     account = {"id": "channel", "app_id": "bot", "platform": "qq"}

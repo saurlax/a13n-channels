@@ -32,7 +32,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from a13n_channels.accounts import Accounts
 from a13n_channels.channels.qq_content import image_type, open_attachment
 from a13n_channels.database import Record
-from a13n_channels.messages import ChannelMessage, message_table
+from a13n_channels.messages import ChannelMessage, message_from_row
 from a13n_channels.replies import REPLY_WAIT_SECONDS, Replies, needs_listener, reply_generation
 from a13n_channels.routing import Route, select_route
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY
@@ -199,18 +199,12 @@ class Deliveries:
         if account["app_id"] != job["account_id"]:
             await self.finish(job, "stopped")
             return
-        platform = account["platform"]
-        rows = await self.store.query(
-            f"SELECT payload FROM @{message_table(platform)} WHERE channel_id = ? AND account_id = ? AND message_id = ?",
-            job["channel_id"],
-            job["account_id"],
-            job["message_id"],
-        )
-        if not rows:
+        private = account["platform"] == "qq" and job["status"] == "queued"
+        source = await self.store.source_row(account, job["message_id"], private=private)
+        if source is None:
             await self.finish(job, "stopped")
             return
-        payload = json.loads(rows[0]["payload"])
-        message = ChannelMessage.model_validate(payload)
+        message = message_from_row(source)
         route = select_route(
             routes,
             job["channel_id"],
@@ -230,7 +224,7 @@ class Deliveries:
                 case "wake_submitted" | "submitted":
                     await self.collect(job, actor, account)
                 case "queued":
-                    await self.submit(job, account, actor, route, message, qq_context=payload.get("qq_context"))
+                    await self.submit(job, account, actor, route, message, qq_context=source.get("context"))
         except ServiceError as error:
             if error.code in {"unavailable", "internal", "rate_limited", "unauthenticated", "forbidden"}:
                 await self.later(job, 30, f"service:{error.code}")
@@ -602,12 +596,7 @@ class Deliveries:
             outcome = "sent"
         except ServiceError as error:
             outcome = "unknown" if error.code == "unavailable" else "failed"
-        await self.store.query(
-            "UPDATE @channel_sends SET status = ?, message_id = ? WHERE delivery_id = ? AND call_id = 'run-failure'",
-            outcome,
-            message_id,
-            job["id"],
-        )
+        await self.store.finish_send(account, job["id"], "run-failure", outcome, message_id, text)
 
     async def collect(self, job: Record, actor: Principal, account: Record) -> None:
         wake = job["status"] == "wake_submitted"

@@ -148,6 +148,13 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(monkeypatch, channe
                 assert receipt == {"message_id": f"sent-{sequence}"}
             image = QQReply(rich=QQMedia(type="media", url="https://assets.example.com/photo.png"))
             assert await reply(account.id, image, runtime, "writer", "ws_qq", "msg-1") == {"message_id": "sent-3"}
+            transcript = await endpoints["list_conversation_messages"]("ws_qq", account.id, "private", "user-1")
+            assert [(item.direction, item.text, item.reply_to_message_id) for item in transcript.messages] == [
+                ("incoming", "hello", None),
+                ("outgoing", "world", "msg-1"),
+                ("outgoing", "world", "msg-1"),
+                ("outgoing", "[QQ image]", "msg-1"),
+            ]
             with pytest.raises(ServiceError, match="AppSecret is required"):
                 await update(account.id, app.QQEdit(app_id="10002"), runtime, "writer", "ws_qq")
             edited = await update(
@@ -156,11 +163,17 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(monkeypatch, channe
             assert (edited.id, edited.name, edited.app_id) == (account.id, new_name.name, "10002")
             await asyncio.wait_for(stopped.wait(), timeout=2)
             assert await messages(account.id, "ws_qq") == []
+            assert (await endpoints["list_channel_conversations"]("ws_qq")).conversations == []
             with pytest.raises(ServiceError, match="qq_message"):
                 await reply(account.id, QQReply(text="world"), runtime, "writer", "ws_qq", "msg-1")
-            assert [row["message_id"] for row in await store.query("SELECT message_id FROM @qq_messages")] == ["msg-1"]
+            assert [
+                row["external_message_id"]
+                for row in await store.query(
+                    "SELECT external_message_id FROM @channel_messages WHERE direction = 'incoming'"
+                )
+            ] == ["msg-1"]
             await delete(account.id, runtime, "writer", "ws_qq")
-            assert await store.query("SELECT message_id FROM @qq_messages") == []
+            assert await store.query("SELECT id FROM @channel_messages") == []
             assert (await list_accounts("ws_qq")).accounts == []
 
     asyncio.run(exercise())

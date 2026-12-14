@@ -167,14 +167,20 @@ def test_weixin_pairing_and_text_exchange(monkeypatch, new_channel, channel_stor
             assert [message.text for message in messages] == ["hello"]
             assert context not in messages[0].model_dump_json()
             assert wx_token not in (await store.query("SELECT credentials FROM @weixin_accounts"))[0]["credentials"]
-            assert context not in (await store.query("SELECT context FROM @weixin_messages"))[0]["context"]
+            assert context not in (await store.query("SELECT context FROM @channel_message_contexts"))[0]["context"]
             receipt = await endpoints["reply_to_weixin_message"](
                 account.id, TextReply(text="reply"), *workspace, messages[0].id
             )
             assert receipt["message_id"].startswith("wxmsg_")
+            transcript = await endpoints["list_conversation_messages"]("ws_wx", account.id, "private", "user1")
+            assert [(item.direction, item.text, item.reply_to_message_id) for item in transcript.messages] == [
+                ("incoming", "hello", None),
+                ("outgoing", "reply", messages[0].id),
+            ]
+            assert context not in transcript.model_dump_json()
             assert upstream_starts == 1
             await endpoints["delete_weixin_channel"](account.id, *workspace)
             assert (await endpoints["list_channel_accounts"]("ws_wx")).accounts == []
-            assert await store.query("SELECT message_id FROM @weixin_messages") == []
+            assert await store.query("SELECT id FROM @channel_messages") == []
 
     asyncio.run(exercise())

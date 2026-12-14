@@ -33,7 +33,7 @@ def incoming(message_id="101", *, sender_id=SENDER_ID, guild_id="900"):
     return {
         "type": 0,
         "id": message_id,
-        "author": {"id": sender_id},
+        "author": {"id": sender_id, "global_name": "Taylor", "username": "taylor"},
         "channel_id": CHANNEL_ID,
         "guild_id": guild_id,
         "content": "hello",
@@ -137,6 +137,8 @@ def test_gateway_receives_reconnects_and_replies_in_the_original_channel(monkeyp
             ("101", "channel", True),
             ("103", "private", None),
         ]
+        assert messages[0].structured == {}
+        assert messages[1].structured == {"conversation_name": "Taylor"}
         assert all(message.channel_id == "account" and message.conversation_id == CHANNEL_ID for message in messages)
         assert [request.method for request in requests] == ["GET", "GET", "GET", "POST"]
 

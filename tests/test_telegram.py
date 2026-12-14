@@ -84,9 +84,11 @@ def test_message_routing_and_bot_mentions_use_telegram_entities():
     value = incoming(text=f"🙂 {mention}", entities=[{"type": "mention", "offset": 3, "length": len(mention)}])
     value["is_topic_message"] = True
     value["message_thread_id"] = 13
+    value["chat"]["title"] = "Support"
     message, context = adapter.message(value, *bot)
     assert message.id == "-100000042:44"
     assert (message.kind, message.conversation_id, message.bot_mentioned) == ("thread", "-100000042:13", True)
+    assert message.structured == {"conversation_name": "Support"}
     assert context == {"chat_id": "-100000042", "message_id": "44", "message_thread_id": "13"}
 
     group_reply, _ = adapter.message(incoming(reply_to_message={"from": BOT}), *bot)
@@ -115,8 +117,11 @@ def test_message_routing_and_bot_mentions_use_telegram_entities():
 
     assert adapter.message(incoming(**{"from": BOT}), *bot) is None
     assert adapter.message(incoming(is_topic_message=True), *bot) is None
-    direct, _ = adapter.message(incoming(chat={"id": 73, "type": "private"}), *bot)
+    direct, _ = adapter.message(
+        incoming(chat={"id": 73, "type": "private", "first_name": "Taylor", "last_name": "Lee"}), *bot
+    )
     assert (direct.kind, direct.conversation_id) == ("private", "73")
+    assert direct.structured == {"conversation_name": "Taylor Lee"}
     private_topic, _ = adapter.message(
         incoming(
             chat={"id": 73, "type": "private"},

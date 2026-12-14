@@ -15,7 +15,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
 from a13n_channels.channels.adapter import Adapter, ChannelError, Configuration, CredentialField, Ingest
-from a13n_channels.messages import ChannelMessage
+from a13n_channels.messages import ChannelMessage, conversation_title
 
 _OPEN_URL = "https://api.dingtalk.com/v1.0/gateway/connections/open"
 _TOPIC = "/v1.0/im/bot/messages/get"
@@ -104,6 +104,7 @@ def _normalize(channel_id: str, data: dict, frame_time: object) -> tuple[Channel
         text=text,
         timestamp=timestamp,
         bot_mentioned=data.get("isInAtList") is True,
+        structured=conversation_title(data.get("senderNick") if kind == "private" else data.get("conversationTitle")),
     ), context
 
 

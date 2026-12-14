@@ -11,7 +11,7 @@ import httpx
 import jwt
 from pydantic import BaseModel, Field, SecretStr, StringConstraints, model_validator
 
-from a13n_channels.messages import ChannelMessage
+from a13n_channels.messages import ChannelMessage, conversation_title
 
 GITHUB_API = "https://api.github.com"
 GITHUB_KINDS = ("issue", "pull_request")
@@ -149,6 +149,7 @@ class GitHubConnection:
             text=text,
             timestamp=created,
             bot_mentioned=addressed,
+            structured=conversation_title(issue.get("title")),
         )
 
     async def scan_thread(self, binding, repo, issue, cursor):

@@ -8,6 +8,7 @@ from a13n_service.app_database import AppDatabase
 from a13n_service.infra.db import Storage, transaction
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Column,
     DateTime,
     Double,
@@ -43,23 +44,6 @@ def account(name: str, *columns: Column | UniqueConstraint) -> Table:
     )
 
 
-def message(platform: str, *columns: Column) -> Table:
-    return table(
-        f"{platform}_messages",
-        Column(
-            "channel_id",
-            Text,
-            ForeignKey(database.name(f"{platform}_accounts") + ".id", ondelete="CASCADE"),
-            primary_key=True,
-        ),
-        Column("account_id", Text, primary_key=True),
-        Column("message_id", Text, primary_key=True),
-        *required("payload"),
-        *columns,
-        Column("sequence", BigInteger, Identity(), nullable=False),
-    )
-
-
 qq_accounts = account(
     "qq_accounts",
     Column("app_id", Text, nullable=False, unique=True),
@@ -84,10 +68,38 @@ connector_accounts = account(
     UniqueConstraint("platform", "app_id"),
 )
 
-qq_messages = message("qq", Column("reply_sequence", Integer, server_default="0", nullable=False))
-weixin_messages = message("weixin", Column("context", Text))
-github_messages = message("github")
-connector_messages = message("connector", Column("context", Text))
+messages = table(
+    "channel_messages",
+    Column("id", Text, primary_key=True),
+    *required("workspace_id", "channel_id", "account_id", "kind", "conversation_id", "direction"),
+    *(Column(name, Text) for name in ("external_message_id", "reply_to_message_id", "sender_id")),
+    *required("text"),
+    Column("bot_mentioned", Boolean),
+    Column("attachments", Text, nullable=False, server_default="[]"),
+    Column("structured", Text, nullable=False, server_default="{}"),
+    Column("sent_at", DateTime(timezone=True), nullable=False),
+    *(Column(name, Text) for name in ("delivery_id", "call_id")),
+    Column("sequence", BigInteger, Identity(), nullable=False),
+)
+conversations = table(
+    "channel_conversations",
+    *(Column(name, Text, primary_key=True) for name in ("channel_id", "account_id", "kind", "conversation_id")),
+    *required("workspace_id"),
+    Column("name", Text),
+    Column("latest_sequence", BigInteger, nullable=False),
+    Column("latest_message_id", Text, ForeignKey(messages.c.id), nullable=False),
+    *required("latest_direction"),
+    Column("latest_sender_id", Text),
+    *required("latest_text"),
+    Column("latest_attachments", Text, nullable=False, server_default="[]"),
+    Column("latest_sent_at", DateTime(timezone=True), nullable=False),
+)
+message_contexts = table(
+    "channel_message_contexts",
+    Column("message_id", Text, ForeignKey(messages.c.id, ondelete="CASCADE"), primary_key=True),
+    Column("context", Text),
+    Column("reply_sequence", Integer, nullable=False, server_default="0"),
+)
 
 routes = table(
     "channel_routes",
@@ -171,6 +183,38 @@ Index(database.name("delivery_route"), deliveries.c.route_id)
 Index(database.name("delivery_tool_key"), deliveries.c.tool_key, unique=True)
 Index(database.name("delivery_destination"), deliveries.c.destination, deliveries.c.status)
 Index(database.name("send_expiry"), sends.c.status, sends.c.expires_at)
+Index(
+    database.name("messages_conversation"),
+    messages.c.workspace_id,
+    messages.c.channel_id,
+    messages.c.account_id,
+    messages.c.kind,
+    messages.c.conversation_id,
+    messages.c.sequence,
+)
+Index(database.name("messages_channel"), messages.c.channel_id)
+Index(
+    database.name("messages_incoming_unique"),
+    messages.c.channel_id,
+    messages.c.account_id,
+    messages.c.external_message_id,
+    unique=True,
+    postgresql_where=text("direction = 'incoming'"),
+)
+Index(
+    database.name("messages_delivery_send_unique"),
+    messages.c.delivery_id,
+    messages.c.call_id,
+    unique=True,
+    postgresql_where=text("delivery_id IS NOT NULL AND call_id IS NOT NULL"),
+)
+Index(
+    database.name("conversations_workspace"),
+    conversations.c.workspace_id,
+    conversations.c.latest_sent_at,
+    conversations.c.latest_sequence,
+)
+Index(database.name("conversations_channel"), conversations.c.channel_id)
 
 ACCOUNTS_VIEW = """
     SELECT id, organization_id, workspace_id, name, app_id, 'qq' AS platform,
