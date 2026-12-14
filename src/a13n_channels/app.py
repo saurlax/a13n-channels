@@ -77,7 +77,6 @@ LEGACY_CONVERSATION_KINDS = {
 
 class ChannelsSettings(Section):
     listener_lock_path: Path | None = None
-    state_path: Path | None = None
 
 
 class QQEdit(BaseModel):
@@ -423,10 +422,7 @@ def definition() -> AppDefinition:
     @asynccontextmanager
     async def open_channels(runtime: Runtime) -> AsyncIterator[None]:
         nonlocal channels
-        settings = runtime.settings.extensions.get(SETTINGS, ChannelsSettings())
-        if settings.state_path is not None:
-            raise RuntimeError("Import the Channels SQLite data, remove state_path, and configure listener_lock_path.")
-        path = settings.listener_lock_path
+        path = runtime.settings.extensions.get(SETTINGS, ChannelsSettings()).listener_lock_path
         if path is None:
             yield
             return

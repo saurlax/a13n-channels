@@ -15,7 +15,7 @@ from a13n_channels.database import database
 
 @pytest.fixture(scope="session")
 def channels_database_url():
-    url = os.environ.get("CHANNELS_TEST_POSTGRES_URL", "postgresql+psycopg:///postgres")
+    url = os.environ.get("A13N_DATABASE__URL", "postgresql+psycopg:///postgres")
     with scratch_database(Database(url=SecretStr(url))) as settings:
         runner.upgrade(settings, OSS)
         apps.upgrade(settings, OSS, database)
