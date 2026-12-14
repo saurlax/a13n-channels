@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
@@ -59,10 +60,12 @@ from a13n_channels.channels.weixin import (
 from a13n_channels.connector_accounts import ConnectorDescription, ConnectorInput, save_account
 from a13n_channels.database import APP_ID, Record, database
 from a13n_channels.delivery import DELIVERY_SWEEP_TIMEOUT, Deliveries
+from a13n_channels.listeners import CLOSE_MARGIN_SECONDS, LEASE_SECONDS, RENEW_SECONDS, Lease, Listener
 from a13n_channels.messages import ChannelMessage, TextReply, message_table
 from a13n_channels.routing import RouteInput
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY, ChannelToolFactory
 
+log = logging.getLogger(__name__)
 LEGACY_CONVERSATION_KINDS = {
     "qq": QQ_CONVERSATION_KINDS,
     "weixin": (WEIXIN_CONVERSATION_KIND,),
@@ -110,7 +113,8 @@ class ChannelsRuntime:
         self.host = runtime
         self.store = store
         self.http = http
-        self.members: dict[str, tuple[str, asyncio.Task]] = {}
+        self.members: dict[str, Listener] = {}
+        self.supervisor: asyncio.Task | None = None
         self.connectors: dict[str, tuple[str, Connection]] = {}
         self.status: dict[str, str] = {}
         self.changed = asyncio.Event()
@@ -118,10 +122,11 @@ class ChannelsRuntime:
         self.qq_scans = QQScans()
         self.qq_probes: set[str] = set()
         self.deliveries = Deliveries(store, runtime, self.send_reply)
+        self.replies = self.deliveries.replies
 
-    def view(self, row: Record) -> QQAccount:
+    def view(self, row: Record, state: str | None = None) -> QQAccount:
         return QQAccount(
-            id=row["id"], name=row["name"], app_id=row["app_id"], state=self.status.get(row["id"], "inactive")
+            id=row["id"], name=row["name"], app_id=row["app_id"], state=self.status.get(row["id"], state or "inactive")
         )
 
     async def _enabled_accounts(self) -> dict[str, Record]:
@@ -143,75 +148,103 @@ class ChannelsRuntime:
             }
         return {row["id"]: row for row in rows if (row["workspace_id"], row["organization_id"]) in scopes}
 
+    def start_listener_supervisor(self) -> None:
+        # Only the Service organization sweep calls this, on control and all processes.
+        if self.supervisor is None or self.supervisor.done():
+            self.supervisor = self.host.tasks.start(self.serve(), name="channels-listeners", service=True)
+
+    async def stop_listener(self, member: Listener) -> None:
+        channel_id = member.lease.channel_id
+        member.deadline.cancel()
+        member.task.cancel()
+        await asyncio.gather(member.task, return_exceptions=True)
+        self.members.pop(channel_id, None)
+        self.connectors.pop(channel_id, None)
+        self.status.pop(channel_id, None)
+        try:
+            await self.store.release_listener(member.lease)
+        except SQLAlchemyError:
+            log.warning("Could not release the listener for %s", channel_id)
+
     async def serve(self) -> None:
+        loop = asyncio.get_running_loop()
         try:
             while True:
                 self.changed.clear()
                 try:
                     desired = await self._enabled_accounts()
-                except SQLAlchemyError:
-                    desired = {}
-                mqtt_workspaces = {row["workspace_id"] for row in desired.values() if row["platform"] == "mqtt"}
-                subscriptions = await self.store.mqtt_subscriptions(mqtt_workspaces) if mqtt_workspaces else {}
-                for channel_id, (generation, task) in list(self.members.items()):
-                    row = desired.get(channel_id)
-                    member = self.connectors.get(channel_id)
-                    connection = member[1] if member else None
-                    mqtt_filters_changed = isinstance(connection, MQTTConnection) and (
-                        connection.subscriptions
-                        != connection.subscription_filters(subscriptions.get(channel_id, set()))
-                    )
-                    if (
-                        row is None
-                        or generation != row["generation"]
-                        or mqtt_filters_changed
-                        or (task.done() and self.status.get(channel_id) not in {"login_required", "inactive"})
-                    ):
-                        task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
-                        self.members.pop(channel_id)
-                        self.connectors.pop(channel_id, None)
-                        self.status.pop(channel_id, None)
-                for channel_id, row in desired.items():
-                    if channel_id not in self.members:
+                    mqtt_workspaces = {row["workspace_id"] for row in desired.values() if row["platform"] == "mqtt"}
+                    subscriptions = await self.store.mqtt_subscriptions(mqtt_workspaces) if mqtt_workspaces else {}
+                    for channel_id, member in list(self.members.items()):
+                        row = desired.get(channel_id)
+                        connector = self.connectors.get(channel_id)
+                        connection = connector[1] if connector else None
+                        filters_changed = isinstance(connection, MQTTConnection) and (
+                            connection.subscriptions
+                            != connection.subscription_filters(subscriptions.get(channel_id, set()))
+                        )
+                        state = self.status[channel_id]
+                        checked_at = loop.time()
+                        if (
+                            row is None
+                            or member.generation != row["generation"]
+                            or filters_changed
+                            or (member.task.done() and state not in {"login_required", "inactive"})
+                            or not await self.store.renew_listener(member.lease, state)
+                        ):
+                            await self.stop_listener(member)
+                        else:
+                            member.renewed(checked_at)
+                    for channel_id, row in desired.items():
+                        if channel_id in self.members:
+                            continue
+                        lease = Lease.new(channel_id)
+                        checked_at = loop.time()
+                        if not await self.store.acquire_listener(lease):
+                            continue
                         try:
-                            task = self._listen(row, subscriptions.get(channel_id, set()))
+                            task = self._listen(row, lease, subscriptions.get(channel_id, set()))
                         except (ServiceError, ChannelError):
                             self.status[channel_id] = "error"
+                            await self.store.renew_listener(lease, "error")
                             continue
-                        self.members[channel_id] = (row["generation"], task)
+                        deadline = loop.call_at(checked_at + LEASE_SECONDS - CLOSE_MARGIN_SECONDS, task.cancel)
+                        self.members[channel_id] = Listener(lease, row["generation"], task, deadline)
+                except SQLAlchemyError:
+                    log.warning("Could not reconcile Channels listeners")
                 await self.qq_scans.expire()
-                now = asyncio.get_running_loop().time()
+                now = loop.time()
                 self.pairings = {key: item for key, item in self.pairings.items() if item.expires > now}
                 try:
-                    await asyncio.wait_for(self.changed.wait(), timeout=3)
+                    await asyncio.wait_for(self.changed.wait(), timeout=RENEW_SECONDS)
                 except TimeoutError:
                     pass
         finally:
-            tasks = [task for _, task in self.members.values()]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self.connectors.clear()
+            await asyncio.gather(*(self.stop_listener(member) for member in list(self.members.values())))
 
-    def _listen(self, row: Record, subscriptions: set[str] | None = None) -> asyncio.Task:
+    def _listen(self, row: Record, lease: Lease, subscriptions: set[str] | None = None) -> asyncio.Task:
         channel_id = row["id"]
+        ready = asyncio.Event()
 
         def status(state: str) -> None:
             self.status[channel_id] = state
+            if state == "connected":
+                ready.set()
+            else:
+                ready.clear()
 
         if row["platform"] == "qq":
             qq = QQConnection(self.http, channel_id, self.store.credentials(row))
 
             async def receive(message: ChannelMessage) -> bool:
-                return await self.store.receive(message, row["generation"])
+                return await self.store.receive(message, row["generation"], lease=lease)
 
             work = qq.listen(receive, status)
         elif row["platform"] == "weixin":
             weixin = WeixinConnection(self.http, channel_id, self.store.weixin_credentials(row))
 
             async def ingest(cursor: str, messages: list[tuple[ChannelMessage, str]]) -> None:
-                await self.store.receive_weixin(row, cursor, messages)
+                await self.store.receive_weixin(row, cursor, messages, lease=lease)
 
             work = weixin.listen(row["cursor"], ingest, status)
         elif row["platform"] in ADAPTERS:
@@ -223,15 +256,23 @@ class ChannelsRuntime:
             async def ingest_connector(
                 message: ChannelMessage | None, *, cursor: str | None = None, context: dict[str, str] | None = None
             ) -> None:
-                await self.store.receive_connector(row, message, cursor, context)
+                await self.store.receive_connector(row, message, cursor, context, lease=lease)
 
             self.connectors[channel_id] = (row["generation"], connection)
             work = connection.listen(row["cursor"], ingest_connector, status)
+            if adapter.reply_requires_listener:
+                work = self.replies.with_listener(
+                    lease,
+                    row,
+                    work,
+                    ready,
+                    lambda message_id, text: self.send_reply(row, message_id, text, listener_connection=connection),
+                )
         else:
             binding = self.store.github_credentials(row)
 
             async def ingest_github(message: ChannelMessage | None, cursor: str | None) -> None:
-                await self.store.receive_github(row, message, cursor)
+                await self.store.receive_github(row, message, cursor, lease=lease)
 
             async def repositories() -> set[str]:
                 return await self.store.github_repositories(row)
@@ -252,6 +293,7 @@ class ChannelsRuntime:
         data: bytes | None = None,
         reference_id: str | None = None,
         mqtt_reply_topic: str | None = None,
+        listener_connection: Connection | None = None,
     ) -> str:
         channel_id = account["id"]
         if account["platform"] == "qq":
@@ -315,9 +357,9 @@ class ChannelsRuntime:
             )
             if not rows:
                 raise not_found("channel_message", message_id)
-            member = self.connectors.get(channel_id)
-            if member is None or member[0] != account["generation"]:
-                raise ServiceError("unavailable", "The connector is reconnecting.")
+            adapter = ADAPTERS[account["platform"]]
+            if adapter.reply_requires_listener and listener_connection is None:
+                raise ServiceError("unavailable", "This reply requires the channel listener.")
             private = rows[0]["context"]
             context = (
                 json.loads(
@@ -333,7 +375,9 @@ class ChannelsRuntime:
                 else {}
             )
             try:
-                connection = member[1]
+                connection = listener_connection or adapter.connect(
+                    self.http, channel_id, account["app_id"], self.store.connector_credentials(account)
+                )
                 message = ChannelMessage.model_validate_json(rows[0]["payload"])
                 if isinstance(connection, MQTTConnection):
                     return await connection.reply(message, text, context, reply_topic=mqtt_reply_topic)
@@ -391,14 +435,14 @@ class ChannelsRuntime:
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise ServiceError("unavailable", "Weixin did not confirm the reply.") from None
 
-    def channel_view(self, row: Record) -> ChannelAccount:
+    def channel_view(self, row: Record, state: str | None = None) -> ChannelAccount:
         default = "login_required" if row["platform"] == "weixin" and not row["account_id"] else "inactive"
         return ChannelAccount(
             id=row["id"],
             platform=row["platform"],
             name=row["name"],
             account_id=row["account_id"],
-            state=self.status.get(row["id"], default),
+            state=self.status.get(row["id"], state or default),
             conversation_kinds=(
                 ADAPTERS[row["platform"]].kinds
                 if row["platform"] in ADAPTERS
@@ -417,21 +461,20 @@ def definition() -> AppDefinition:
         store = Accounts(runtime.storage, runtime.keys)
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as http:
             active = ChannelsRuntime(runtime, store, http)
-            await active.deliveries.recover_interrupted_sends()
             factories = [runtime.plugins.require(key) for key in (FACTORY_KEY, DELIVERY_FACTORY_KEY)]
             for factory in factories:
                 assert isinstance(factory, ChannelToolFactory)
                 factory.channels = active
             channels = active
-            supervisor = runtime.tasks.start(active.serve(), name="channels-listeners", service=True)
             try:
                 yield
             finally:
                 for factory in factories:
                     factory.channels = None
                 channels = None
-                supervisor.cancel()
-                await asyncio.gather(supervisor, return_exceptions=True)
+                if active.supervisor is not None:
+                    active.supervisor.cancel()
+                    await asyncio.gather(active.supervisor, return_exceptions=True)
                 await active.qq_scans.close()
 
     async def startup(runtime: Runtime, stack: AsyncExitStack) -> None:
@@ -439,6 +482,8 @@ def definition() -> AppDefinition:
 
     async def sweep_deliveries(_runtime: Runtime, organization_id: str) -> None:
         if channels is not None:
+            channels.start_listener_supervisor()
+            await channels.replies.expire(organization_id)
             await channels.deliveries.sweep(organization_id)
 
     def require_channels() -> ChannelsRuntime:
@@ -459,9 +504,10 @@ def definition() -> AppDefinition:
                WHERE workspace_id = ? ORDER BY name, id""",
             workspace_id,
         )
+        states = await channels.store.listener_states(workspace_id)
         return ChannelList(
             configured=True,
-            accounts=[channels.channel_view(row) for row in rows],
+            accounts=[channels.channel_view(row, states.get(row["id"])) for row in rows],
             qq_scan_available=True,
             connectors=[
                 ConnectorDescription(key=item.key, label=item.label, label_zh=item.label_zh, fields=item.fields)
@@ -742,7 +788,8 @@ def definition() -> AppDefinition:
         rows = await channels.store.query(
             "SELECT * FROM @qq_accounts WHERE workspace_id = ? ORDER BY name, id", workspace_id
         )
-        return QQAccounts(configured=True, accounts=[channels.view(row) for row in rows])
+        states = await channels.store.listener_states(workspace_id)
+        return QQAccounts(configured=True, accounts=[channels.view(row, states.get(row["id"])) for row in rows])
 
     async def create_qq(active: ChannelsRuntime, scope: WorkspaceScope, body: QQCreate) -> QQAccount:
         if body.app_id in active.qq_probes:
@@ -792,7 +839,9 @@ def definition() -> AppDefinition:
             )
             if registered:
                 await probe.verify_credentials()
-                if active.status.get(channel_id) != "connected":
+                if (await active.store.listener_states(scope.workspace_id)).get(
+                    channel_id, active.status.get(channel_id)
+                ) != "connected":
                     raise ServiceError("unavailable", "The current QQ listener is disconnected.")
             else:
                 await probe.test_connection()

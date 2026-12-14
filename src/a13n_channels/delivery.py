@@ -33,6 +33,7 @@ from a13n_channels.accounts import Accounts
 from a13n_channels.channels.qq_content import image_type, open_attachment
 from a13n_channels.database import Record
 from a13n_channels.messages import ChannelMessage, message_table
+from a13n_channels.replies import REPLY_WAIT_SECONDS, Replies, needs_listener, reply_generation
 from a13n_channels.routing import Route, select_route
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY
 
@@ -79,6 +80,7 @@ class Deliveries:
         self.store = store
         self.runtime = runtime
         self.send_reply = send_reply
+        self.replies = Replies(store, runtime)
 
     async def actor(self, principal_id: str, account: Record) -> Principal:
         scope = WorkspaceScope(account["organization_id"], account["workspace_id"])
@@ -90,12 +92,6 @@ class Deliveries:
         return replace(
             actor, grants=tuple(replace(grant, verbs=grant.verbs & {"read", "run"}) for grant in actor.grants)
         )
-
-    async def recover_interrupted_sends(self) -> None:
-        """A stopped listener process may have left platform sends unconfirmed."""
-        async with self.store.transaction() as db:
-            await db.execute("UPDATE @channel_sends SET status = 'unknown' WHERE status = 'sending'")
-            await db.execute("UPDATE @channel_deliveries SET status = 'unknown' WHERE status = 'sending'")
 
     async def sweep(self, organization_id: str) -> None:
         token = token_hex(16)
@@ -573,7 +569,7 @@ class Deliveries:
                     (*scope, thread_id, job["route_id"], generation),
                 )
 
-    async def claim_failure_notice(self, delivery_id: str, status: str, text: str) -> bool:
+    async def claim_failure_notice(self, delivery_id: str, status: str, text: str, account: Record) -> bool:
         async with self.store.transaction() as db:
             claimed = (
                 await db.execute(
@@ -582,16 +578,23 @@ class Deliveries:
                 )
             ).rowcount
             if claimed:
+                queued = needs_listener(account)
                 await db.execute(
-                    """INSERT INTO @channel_sends (delivery_id, call_id, text, status)
-                       VALUES (?, 'run-failure', ?, 'sending')""",
-                    (delivery_id, text),
+                    """INSERT INTO @channel_sends (delivery_id, call_id, text, status, generation, expires_at)
+                       VALUES (?, 'run-failure', ?, ?, ?, clock_timestamp() + make_interval(secs => ?))""",
+                    (
+                        delivery_id,
+                        text,
+                        "queued" if queued else "sending",
+                        reply_generation(account) if queued else None,
+                        REPLY_WAIT_SECONDS if queued else 120,
+                    ),
                 )
             return bool(claimed)
 
     async def notify_failure(self, job: Record, account: Record, status: str, failure: Failure | None) -> None:
         text = failure_notice(status, failure)
-        if not await self.claim_failure_notice(job["id"], status, text):
+        if not await self.claim_failure_notice(job["id"], status, text, account) or needs_listener(account):
             return
         message_id = None
         try:
@@ -677,7 +680,7 @@ class Deliveries:
             return
         sends = await self.store.query("SELECT status FROM @channel_sends WHERE delivery_id = ?", job["id"])
         statuses = {row["status"] for row in sends}
-        if statuses & {"sending", "unknown"}:
+        if statuses & {"queued", "sending", "unknown"}:
             await self.finish(job, "unknown", "reply")
         elif "sent" in statuses:
             await self.finish(job, "replied")

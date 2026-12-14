@@ -22,7 +22,9 @@ from a13n_channels import delivery
 from a13n_channels.accounts import Accounts
 from a13n_channels.channels import qq
 from a13n_channels.delivery import Deliveries
+from a13n_channels.listeners import Lease
 from a13n_channels.messages import ChannelMessage
+from a13n_channels.replies import Replies
 from a13n_channels.routing import RouteInput, Source, select_route
 
 
@@ -1332,5 +1334,63 @@ def test_organization_sweep_scopes_accounts_and_recovers_a_cancelled_claim(chann
         await deliveries.sweep("sweep-org")
         assert passed[-1] == {"sweep-active"} and len(passed) == 4
         assert await store.query("SELECT token FROM @delivery_sweeps") == []
+
+    asyncio.run(exercise())
+
+
+def test_listener_takeover_keeps_an_unacknowledged_reply_from_being_sent_twice(channel_storage, monkeypatch):
+    async def exercise():
+        store = store_for(channel_storage)
+        await store.query(
+            "INSERT INTO @qq_accounts VALUES ('channel', 'handoff-org', 'handoff-ws', 'Bot', 'bot', 'credentials', 1)"
+        )
+        (account,) = await store.query("SELECT * FROM @channel_accounts")
+        await store.save_route(
+            "handoff-ws",
+            "route",
+            rule("Route", "agent", ("channel", "private", "*")),
+            principal_id="owner",
+            create=True,
+        )
+        assert await store.receive(incoming("source"), "credentials")
+        (job,) = await store.query("SELECT * FROM @channel_deliveries")
+
+        replies = Replies(store, SimpleNamespace(storage=channel_storage))
+        monkeypatch.setattr(replies, "authorize_reply", AsyncMock())
+        first = Lease.new("channel")
+        assert await store.acquire_listener(first)
+        queued = asyncio.create_task(replies.request(job, "call-id", "hello", account, "run", "attempt"))
+        ready = asyncio.Event()
+        started = asyncio.Event()
+        ready.set()
+
+        async def send(message_id, text):
+            assert (message_id, text) == ("source", "hello")
+            started.set()
+            await asyncio.Future()
+
+        sending = asyncio.create_task(replies.send_pending(first, account, ready, send))
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+        finally:
+            sending.cancel()
+            await asyncio.gather(sending, return_exceptions=True)
+
+        await store.query("UPDATE @listener_leases SET expires_at = clock_timestamp() WHERE token = ?", first.token)
+        successor = Lease.new("channel")
+        assert await store.acquire_listener(successor)
+        assert await replies.next_reply(account) is None
+        (entry,) = await store.query("SELECT status FROM @channel_sends")
+        assert entry["status"] == "sending"
+        await store.query("UPDATE @channel_sends SET expires_at = clock_timestamp() WHERE delivery_id = ?", job["id"])
+        await store.query("INSERT INTO organizations (id, name) VALUES ('handoff-org', 'Probe')")
+        await store.query(
+            "INSERT INTO workspaces (id, organization_id, name) VALUES ('handoff-ws', 'handoff-org', 'Probe')"
+        )
+        await replies.expire("handoff-org")
+        async with asyncio.timeout(5):
+            assert await queued == {"status": "unknown"}
+            assert await replies.request(job, "call-id", "hello", account, "run", "attempt") == {"status": "unknown"}
 
     asyncio.run(exercise())

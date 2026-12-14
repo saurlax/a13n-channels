@@ -49,6 +49,8 @@ def import_sqlite(path: Path, url: str) -> dict[str, int]:
             for table in tables:
                 name = table.name.removeprefix(database.prefix)
                 columns = [column.name for column in table.c if column.identity is None]
+                if name == "channel_sends":
+                    columns = ["delivery_id", "call_id", "text", "status", "message_id"]
                 source_columns = {row["name"] for row in source.execute(f"PRAGMA table_info({name})")}
                 if not set(columns) <= source_columns:
                     raise ValueError(
@@ -57,7 +59,12 @@ def import_sqlite(path: Path, url: str) -> dict[str, int]:
                 cursor = source.execute(f"SELECT {', '.join(columns)} FROM {name} ORDER BY rowid")
                 counts[name] = 0
                 while batch := cursor.fetchmany(500):
-                    target.execute(table.insert(), [dict(row) for row in batch])
+                    rows = [dict(row) for row in batch]
+                    if name in {"channel_deliveries", "channel_sends"}:
+                        for row in rows:
+                            if row["status"] == "sending":
+                                row["status"] = "unknown"
+                    target.execute(table.insert(), rows)
                     counts[name] += len(batch)
     finally:
         engine.dispose()

@@ -274,4 +274,5 @@ ADAPTER = Adapter(
     ),
     bind=_bind,
     connect=WeComConnection,
+    reply_requires_listener=True,
 )

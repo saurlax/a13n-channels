@@ -94,6 +94,7 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(monkeypatch, channe
         assert (await endpoints["list_qq_accounts"]("ws_qq")).model_dump() == {"configured": False, "accounts": []}
         async with AsyncExitStack() as stack:
             await definition.startup(runtime, stack)
+            await definition.sweeps[0].run(runtime, "org_qq")
             list_accounts = endpoints["list_qq_accounts"]
             create = endpoints["add_qq_account"]
             rename = endpoints["rename_channel_account"]

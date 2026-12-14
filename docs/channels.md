@@ -4,7 +4,9 @@
 
 Channels stores accounts, message history, delivery routes and pending deliveries in Service PostgreSQL. Configure the Service encryption key for bot credentials and private reply data. Service applies the Channels schema migrations when automatic migration is enabled.
 
-Run Channels in one Service process using the `all` role. Each Service process with Channels installed starts its own listeners for organizations that enable the App. The Service control scheduler advances due deliveries in bounded passes for each enabled organization.
+Install the same Channels build on every Service process. Use one or more control processes with separate workers, or use the `all` role. Service PostgreSQL coordinates one listener owner per channel account across control processes. Workers read channel history and reply through Channels tools. Replies that need a live connection, such as WeCom, go to the control process that owns it.
+
+Share the Service database, Redis, and encryption keys across all processes. For Console QR pairing behind multiple control replicas, route the pairing requests to the same replica until completion. Apply App migrations and drain the previous Channels build before starting the new replicas. [Deployment design](distributed-deployment.md)
 
 ### Upgrade from SQLite
 

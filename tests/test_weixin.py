@@ -111,6 +111,7 @@ def test_weixin_pairing_and_text_exchange(monkeypatch, new_channel, channel_stor
     async def exercise():
         async with AsyncExitStack() as stack:
             await definition.startup(runtime, stack)
+            await definition.sweeps[0].run(runtime, "org")
             writer = SimpleNamespace(id="writer")
             workspace = (runtime, writer, "ws_wx")
             list_accounts = endpoints["list_channel_accounts"]

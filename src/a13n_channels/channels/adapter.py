@@ -58,3 +58,4 @@ class Adapter:
     bind: Callable[[httpx.AsyncClient, Configuration], Awaitable[str]]
     connect: Callable[[httpx.AsyncClient, str, str, Configuration], Connection]
     migrate_config: Callable[[Configuration], dict[str, str]] | None = None
+    reply_requires_listener: bool = False
