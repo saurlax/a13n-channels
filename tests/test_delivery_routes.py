@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,10 +10,12 @@ import httpx
 import pytest
 from a13n_harness import ModelCapability
 from a13n_service.infra.crypto import KeyRing
+from a13n_service.infra.db import transaction
 from a13n_service.infra.errors import ServiceError
 from a13n_service.runs import inputs
 from a13n_service.runs.schemas import NewThread
 from a13n_service.tenancy.authorize import Grant, Principal, allowed_verbs
+from a13n_service.tenancy.tables import OrganizationRow, WorkspaceRow
 from pydantic import SecretStr
 
 from a13n_channels import delivery
@@ -1240,3 +1243,86 @@ def test_failure_notice_only_publishes_fixed_diagnostics(code, detail, expected)
     notice = delivery.failure_notice("failed", failure)
     assert expected in notice
     assert "private" not in notice
+
+
+def test_organization_sweep_scopes_accounts_and_recovers_a_cancelled_claim(channel_storage, monkeypatch):
+    async def exercise():
+        async with transaction(channel_storage) as session:
+            session.add_all(
+                [
+                    OrganizationRow(id="sweep-org", name="First"),
+                    OrganizationRow(id="sweep-other-org", name="Second"),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    WorkspaceRow(id="sweep-active", organization_id="sweep-org", name="Active"),
+                    WorkspaceRow(
+                        id="sweep-archived",
+                        organization_id="sweep-org",
+                        name="Archived",
+                        archived_at=datetime.now(UTC),
+                    ),
+                    WorkspaceRow(id="sweep-other", organization_id="sweep-other-org", name="Other"),
+                ]
+            )
+
+        store = store_for(channel_storage)
+        for name, organization in (
+            ("sweep-active", "sweep-org"),
+            ("sweep-archived", "sweep-org"),
+            ("sweep-other", "sweep-other-org"),
+        ):
+            await store.query(
+                "INSERT INTO @qq_accounts VALUES (?, ?, ?, 'Bot', ?, 'encrypted', 1)",
+                name,
+                organization,
+                name,
+                name,
+            )
+        for name in ("sweep-active", "sweep-other"):
+            await store.save_route(
+                name,
+                name,
+                rule("Route", "agent", (name, "private", "*")),
+                principal_id="owner",
+                create=True,
+            )
+            await store.receive(incoming("due").model_copy(update={"channel_id": name}), "encrypted")
+        deliveries = Deliveries(store, SimpleNamespace(storage=channel_storage), AsyncMock())
+        entered = asyncio.Event()
+        passed = []
+
+        async def process(accounts):
+            passed.append(set(accounts))
+            if len(passed) == 1:
+                entered.set()
+                await asyncio.Future()
+
+        monkeypatch.setattr(deliveries, "process", process)
+        first = asyncio.create_task(deliveries.sweep("sweep-org"))
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+            await deliveries.sweep("sweep-org")
+            assert passed == [{"sweep-active"}]
+            await deliveries.sweep("sweep-other-org")
+            assert passed[-1] == {"sweep-other"}
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+        await deliveries.sweep("sweep-org")
+        assert passed == [{"sweep-active"}, {"sweep-other"}, {"sweep-active"}]
+
+        # A process exit can leave a lease that only an expiry lets another pass take over.
+        await store.query(
+            "INSERT INTO @delivery_sweeps VALUES ('sweep-org', 'expired-token', statement_timestamp() - interval '1 second')"
+        )
+        await deliveries.sweep("sweep-org")
+        assert passed[-1] == {"sweep-active"} and len(passed) == 4
+        assert await store.query("SELECT token FROM @delivery_sweeps") == []
+
+    asyncio.run(exercise())

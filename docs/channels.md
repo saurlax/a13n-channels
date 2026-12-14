@@ -9,7 +9,7 @@ Channels stores accounts, message history, delivery routes and pending deliverie
 listener_lock_path = "/var/lib/a13n-channels/listeners.lock"
 ```
 
-You can also set `A13N_CHANNELS__LISTENER_LOCK_PATH`. The lock coordinates listener ownership. Service applies the Channels schema migrations along with its own migrations when automatic migration is enabled.
+You can also set `A13N_CHANNELS__LISTENER_LOCK_PATH`. The lock coordinates listener ownership. The Service control scheduler advances due deliveries in bounded passes for each enabled organization. Service applies the Channels schema migrations along with its own migrations when automatic migration is enabled.
 
 ### Upgrade from SQLite
 

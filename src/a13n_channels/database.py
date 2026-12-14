@@ -9,6 +9,7 @@ from a13n_service.infra.db import Storage, transaction
 from sqlalchemy import (
     BigInteger,
     Column,
+    DateTime,
     Double,
     ForeignKey,
     Identity,
@@ -137,6 +138,12 @@ sends = table(
     Column("call_id", Text, primary_key=True),
     *required("text", "status"),
     Column("message_id", Text),
+)
+delivery_sweeps = table(
+    "delivery_sweeps",
+    Column("organization_id", Text, primary_key=True),
+    Column("token", Text, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
 )
 Index(database.name("routes_workspace"), routes.c.workspace_id)
 Index(database.name("delivery_due"), deliveries.c.status, deliveries.c.next_at)
