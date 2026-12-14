@@ -8,7 +8,6 @@ from a13n_harness.plugin_factories import build_harness_plugin_factory_catalog
 from a13n_service.infra.crypto import KeyRing
 from a13n_service.infra.errors import ServiceError
 from a13n_service.infra.tasks import Tasks
-from a13n_service.settings import load_settings
 from a13n_service.tenancy.authorize import WorkspaceScope
 from pydantic import SecretStr
 
@@ -18,7 +17,7 @@ from a13n_channels.channels.qq_content import QQMedia, QQReply
 from a13n_channels.messages import ChannelMessage
 
 
-def test_qq_accounts_and_messages_are_owned_by_the_workspace(tmp_path, monkeypatch, channel_storage):
+def test_qq_accounts_and_messages_are_owned_by_the_workspace(monkeypatch, channel_storage):
     allowed = True
     stopped = asyncio.Event()
     stored = asyncio.Event()
@@ -78,14 +77,9 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(tmp_path, monkeypat
     monkeypatch.setattr(app, "short_session", short_session)
     monkeypatch.setattr(app, "workspace_scope", authorize)
     definition = app.definition()
-    lock = tmp_path / "qq.lock"
-    config = tmp_path / "service.toml"
-    config.write_text(f'[channels]\nlistener_lock_path = "{lock}"\n')
-    settings = load_settings(config, extensions=definition.settings)
     keys = KeyRing(active_key_id="test", keys={"test": SecretStr(base64.b64encode(b"k" * 32).decode())})
     runtime = SimpleNamespace(
         storage=channel_storage,
-        settings=settings,
         keys=keys,
         tasks=Tasks(),
         plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),

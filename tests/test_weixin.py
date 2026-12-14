@@ -19,7 +19,7 @@ from a13n_channels.messages import TextReply
 
 
 @pytest.mark.parametrize("new_channel", [False, True])
-def test_weixin_pairing_and_text_exchange(monkeypatch, tmp_path, new_channel, channel_storage):
+def test_weixin_pairing_and_text_exchange(monkeypatch, new_channel, channel_storage):
     polled = asyncio.Event()
     wx_token = "fixture-token"
     context = "fixture-context"
@@ -98,12 +98,9 @@ def test_weixin_pairing_and_text_exchange(monkeypatch, tmp_path, new_channel, ch
     monkeypatch.setattr(app, "short_session", short_session)
     monkeypatch.setattr(app, "workspace_scope", authorize)
     definition = app.definition()
-    lock = tmp_path / "channels.lock"
-    settings = SimpleNamespace(extensions={"channels": app.ChannelsSettings(listener_lock_path=lock)})
     keys = KeyRing(active_key_id="test", keys={"test": SecretStr(base64.b64encode(b"k" * 32).decode())})
     runtime = SimpleNamespace(
         storage=channel_storage,
-        settings=settings,
         keys=keys,
         tasks=Tasks(),
         plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),

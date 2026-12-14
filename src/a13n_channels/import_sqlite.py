@@ -10,7 +10,6 @@ from a13n_service.settings import load_settings
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from a13n_channels.app import SETTINGS, ChannelsSettings
 from a13n_channels.database import database
 
 LEGACY_TABLES = (
@@ -70,7 +69,7 @@ def main() -> None:
     parser.add_argument("sqlite_path", type=Path)
     parser.add_argument("--config", type=Path, help="Service configuration file")
     args = parser.parse_args()
-    settings = load_settings(args.config, extensions={SETTINGS: ChannelsSettings})
+    settings = load_settings(args.config)
     try:
         counts = import_sqlite(args.sqlite_path, settings.database.url.get_secret_value())
     except BlockingIOError:
