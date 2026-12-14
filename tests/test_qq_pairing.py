@@ -17,7 +17,7 @@ from a13n_channels.channels import qq_pairing
 from a13n_channels.channels.qq_pairing import QQScanSave
 
 
-def test_qq_scan_saves_credentials_only_for_the_initiating_workspace_and_actor(tmp_path, monkeypatch, channel_storage):
+def test_qq_scan_saves_credentials_only_for_the_initiating_workspace_and_actor(monkeypatch, channel_storage):
     tasks = {}
     polls = {}
 
@@ -81,12 +81,9 @@ def test_qq_scan_saves_credentials_only_for_the_initiating_workspace_and_actor(t
 
     monkeypatch.setattr(app, "short_session", lambda _storage: ScopeSession())
     monkeypatch.setattr(app, "workspace_scope", authorize)
-    lock = tmp_path / "channels.lock"
-    settings = app.ChannelsSettings(listener_lock_path=lock)
     keys = KeyRing(active_key_id="test", keys={"test": SecretStr(base64.b64encode(b"k" * 32).decode())})
     runtime = SimpleNamespace(
         storage=channel_storage,
-        settings=SimpleNamespace(extensions={"channels": settings}),
         keys=keys,
         tasks=Tasks(),
         plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),

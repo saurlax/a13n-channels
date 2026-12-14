@@ -1,11 +1,9 @@
 """Workspace channel management and outbound listeners."""
 
 import asyncio
-import fcntl
 import json
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
 from typing import Annotated
 
 import httpx
@@ -18,7 +16,6 @@ from a13n_service.infra.ids import new_object_id
 from a13n_service.resources.agents import service as agents
 from a13n_service.runs import threads
 from a13n_service.runs.runtime import Runtime
-from a13n_service.settings import Section
 from a13n_service.tenancy.access import WorkspaceScope, workspace_scope
 from a13n_service.tenancy.app_plugins import app_router, policy
 from a13n_service.tenancy.authorize import authorize
@@ -66,17 +63,12 @@ from a13n_channels.messages import ChannelMessage, TextReply, message_table
 from a13n_channels.routing import RouteInput
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY, ChannelToolFactory
 
-SETTINGS = "channels"
 LEGACY_CONVERSATION_KINDS = {
     "qq": QQ_CONVERSATION_KINDS,
     "weixin": (WEIXIN_CONVERSATION_KIND,),
     "github": GITHUB_KINDS,
     "github_app": GITHUB_KINDS,
 }
-
-
-class ChannelsSettings(Section):
-    listener_lock_path: Path | None = None
 
 
 class QQEdit(BaseModel):
@@ -422,32 +414,25 @@ def definition() -> AppDefinition:
     @asynccontextmanager
     async def open_channels(runtime: Runtime) -> AsyncIterator[None]:
         nonlocal channels
-        path = runtime.settings.extensions.get(SETTINGS, ChannelsSettings()).listener_lock_path
-        if path is None:
-            yield
-            return
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with path.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            store = Accounts(runtime.storage, runtime.keys)
-            async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as http:
-                active = ChannelsRuntime(runtime, store, http)
-                await active.deliveries.recover_interrupted_sends()
-                factories = [runtime.plugins.require(key) for key in (FACTORY_KEY, DELIVERY_FACTORY_KEY)]
+        store = Accounts(runtime.storage, runtime.keys)
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as http:
+            active = ChannelsRuntime(runtime, store, http)
+            await active.deliveries.recover_interrupted_sends()
+            factories = [runtime.plugins.require(key) for key in (FACTORY_KEY, DELIVERY_FACTORY_KEY)]
+            for factory in factories:
+                assert isinstance(factory, ChannelToolFactory)
+                factory.channels = active
+            channels = active
+            supervisor = runtime.tasks.start(active.serve(), name="channels-listeners", service=True)
+            try:
+                yield
+            finally:
                 for factory in factories:
-                    assert isinstance(factory, ChannelToolFactory)
-                    factory.channels = active
-                channels = active
-                supervisor = runtime.tasks.start(active.serve(), name="channels-listeners", service=True)
-                try:
-                    yield
-                finally:
-                    for factory in factories:
-                        factory.channels = None
-                    channels = None
-                    supervisor.cancel()
-                    await asyncio.gather(supervisor, return_exceptions=True)
-                    await active.qq_scans.close()
+                    factory.channels = None
+                channels = None
+                supervisor.cancel()
+                await asyncio.gather(supervisor, return_exceptions=True)
+                await active.qq_scans.close()
 
     async def startup(runtime: Runtime, stack: AsyncExitStack) -> None:
         await stack.enter_async_context(open_channels(runtime))
@@ -458,7 +443,7 @@ def definition() -> AppDefinition:
 
     def require_channels() -> ChannelsRuntime:
         if channels is None:
-            raise ServiceError("unavailable", "Channels storage is not configured.")
+            raise ServiceError("unavailable", "Channels is unavailable.")
         return channels
 
     async def writable_scope(runtime: Runtime, actor: Actor, workspace_id: str) -> WorkspaceScope:
@@ -1301,7 +1286,6 @@ def definition() -> AppDefinition:
         name="Channels",
         factory_keys=frozenset({FACTORY_KEY, DELIVERY_FACTORY_KEY}),
         routers=(router,),
-        settings={SETTINGS: ChannelsSettings},
         startup=startup,
         sweeps=(OrganizationSweep("deliveries", every=1, timeout=DELIVERY_SWEEP_TIMEOUT, run=sweep_deliveries),),
         database=database,

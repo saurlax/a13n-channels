@@ -269,7 +269,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
     async def accounts(self, ctx: RunContext[AgentContext], *, sending: bool = False):
         active = self.factory.channels
         if active is None:
-            raise ModelRetry("Channels is not configured on this Service.")
+            raise ModelRetry("Channels is unavailable.")
         async with short_session(active.host.storage) as session:
             run = await active_run(session, ctx)
             scope = WorkspaceScope(run.organization_id, run.workspace_id)
@@ -435,7 +435,7 @@ class ChannelTools(AbstractHarnessPlugin):
     async def source(self, ctx: RunContext[AgentContext], message_id: str | None = None, *, from_trigger: bool = False):
         active = self.factory.channels
         if active is None:
-            raise ModelRetry("Channels is not configured on this Service.")
+            raise ModelRetry("Channels is unavailable.")
         async with short_session(active.host.storage) as session:
             run = await active_run(session, ctx)
             origins = [run.id]
