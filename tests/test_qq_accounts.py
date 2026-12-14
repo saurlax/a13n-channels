@@ -91,10 +91,13 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(tmp_path, monkeypat
         tasks=Tasks(),
         plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),
     )
-    endpoints = {route.name: route.endpoint for route in definition.routers[0].routes}
+    routes = {route.name: route for route in definition.routers[0].routes}
+    endpoints = {name: route.endpoint for name, route in routes.items()}
 
     async def exercise():
         nonlocal allowed
+        assert routes["list_qq_accounts"].path == "/api/v1/apps/saurlax.channels/qq/accounts"
+        assert (await endpoints["list_qq_accounts"]("ws_qq")).model_dump() == {"configured": False, "accounts": []}
         async with AsyncExitStack() as stack:
             await definition.startup(runtime, stack)
             list_accounts = endpoints["list_qq_accounts"]

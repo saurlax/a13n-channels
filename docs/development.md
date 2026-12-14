@@ -17,11 +17,15 @@ See the [README](../README.md#build-and-install) for prerequisites and installat
 
 ## Develop the Console frontend
 
-For live frontend development, install this project editable into the prepared host environment with `uv pip install --python /path/to/host/.venv/bin/python -e .`, run `make dev` here, and reload the App page after each build. `make dev` emits the real host-mounted bundle; it does not run a separate React application. Restart Service after Python changes, installation or upgrades. Increment the version in `pyproject.toml` when changing shipped frontend bytes: Service versions its frontend URLs by the installed distribution version. The Makefile selects the wheel using the current manifest version even when older artifacts remain in `dist/`.
+For live frontend development, install this project editable into the prepared host environment with `uv pip install --python /path/to/host/.venv/bin/python -e .`, run `make dev` here, and reload the App page after each build. `make dev` emits the real host-mounted bundle; it does not run a separate React application. Restart Service after Python changes, installation or upgrades. Service versions its frontend URLs by the installed Python distribution version. The Makefile installs the wheel produced by the current build even when older artifacts remain in `dist/`.
 
 ## Release
 
-The GitHub Actions workflow runs these build/test steps on pushes and pull requests and uploads wheel/sdist artifacts. It also rebuilds a wheel from the sdist using its prebuilt frontend. The separate tag-triggered release workflow follows the same build-artifact → publish-job pattern as Service. Configure your GitHub `pypi` environment with a `PYPI_TOKEN` secret and any required approvals, choose a unique distribution name, then update `pyproject.toml` and push a matching `vX.Y.Z` tag to publish. Release tags must match the current project version. The publish job only downloads verified artifacts and runs `uv publish`; it does not rebuild. Ordinary pushes and pull requests never publish. Deployment remains owned by your project.
+The [Build and Publish workflow](../.github/workflows/publish.yml) builds a source distribution, builds the wheel from it, and tests the installed wheel on branch pushes, pull requests, and releases.
+
+The Python distribution version comes from Git. Use a checkout with full history and tags to build from Git. An untagged commit produces a development version, and a source distribution records its resolved version so it can be rebuilt without Git.
+
+Publish a GitHub Release with a `vX.Y.Z` tag on the commit you want to release. The workflow checks the installed wheel version against the tag before uploading the distributions to [PyPI](https://pypi.org/project/a13n-channels/) through Trusted Publishing. The PyPI publisher uses owner `saurlax`, repository `a13n-channels`, workflow `publish.yml`, and GitHub environment `pypi`.
 
 ## Source map
 

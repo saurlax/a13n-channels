@@ -1,12 +1,16 @@
-name: Release App
+name: Build and Publish
 on:
   push:
-    tags: ['v*']
+    branches: ['**']
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: release-app
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 jobs:
   build:
     name: Build Python distributions
@@ -14,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -29,34 +34,37 @@ jobs:
           node-version: '24'
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
-      - name: Require tag to match project version
-        run: |
-          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          test "$GITHUB_REF_NAME" = "v$version"
       - name: Build and verify distributions
         run: |
           make setup
           make verify
+      - name: Require tag to match the built wheel version
+        if: github.event_name == 'release'
+        run: |
+          version=$(.venv/bin/python -c 'from importlib.metadata import version; print(version("a13n-channels"))')
+          if [[ "$GITHUB_REF_NAME" != "v$version" || "$version" == *.dev* || "$version" == *+* ]]; then
+            printf 'Release tag %s must match a publishable wheel version. Built %s.\n' "$GITHUB_REF_NAME" "$version" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: app-python-dist
+          name: dist
           path: dist/*
           if-no-files-found: error
           retention-days: 7
   publish:
     name: Publish Python distributions
     needs: build
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
-    environment: pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/p/a13n-channels
+    permissions:
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: app-python-dist
+          name: dist
           path: dist
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
-      - name: Publish to PyPI
-        env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
-        run: uv publish --check-url https://pypi.org/simple/ dist/*
+      - uses: pypa/gh-action-pypi-publish@release/v1

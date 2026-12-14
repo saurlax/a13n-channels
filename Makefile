@@ -2,7 +2,16 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 HOST_SOURCE ?= $(CURDIR)/.host/agent-foundation
 PYTHON := $(CURDIR)/.venv/bin/python
-WHEEL = $(shell "$(PYTHON)" scripts/wheel_path.py)
+DIST_DIR ?= dist
+
+define build_for_install
+set -e; \
+build_dir=$$(mktemp -d); \
+trap 'rm -rf "$$build_dir"' EXIT; \
+$(MAKE) build DIST_DIR="$$build_dir"; \
+mkdir -p "$(DIST_DIR)"; \
+cp "$$build_dir"/*.whl "$$build_dir"/*.tar.gz "$(DIST_DIR)/"
+endef
 
 .PHONY: help host setup frontend build check test verify dev install
 help: ## Show local development commands
@@ -27,22 +36,24 @@ frontend: ## Build the host-mounted ESM frontend into the Python package
 	pnpm --dir frontend build
 
 build: frontend ## Build wheel and source distribution with prebuilt frontend assets
-	uv build --python 3.13 --wheel --sdist
+	uv build --python 3.13 --out-dir "$(DIST_DIR)"
 
 check: ## Check Python formatting and lint
-	"$(PYTHON)" -m ruff check src tests scripts
-	"$(PYTHON)" -m ruff format --check src tests scripts
+	"$(PYTHON)" -m ruff check src tests
+	"$(PYTHON)" -m ruff format --check src tests
 
 test: ## Test the installed plugin, discovery, API and packaged assets
 	"$(PYTHON)" -m pytest tests -q
 
-verify: build check ## Test the wheel installed in the development environment
-	uv pip install --python "$(PYTHON)" --no-deps --reinstall "$(WHEEL)"
+verify: check ## Test the wheel installed in the development environment
+	$(build_for_install); \
+	uv pip install --python "$(PYTHON)" --no-deps --reinstall "$$build_dir"/*.whl
 	$(MAKE) test
 
 dev: ## Rebuild frontend on changes; reload the App page after each build
 	pnpm --dir frontend dev
 
-install: build ## Install wheel into an existing compatible host (HOST_PYTHON=/path/to/python)
+install: ## Install wheel into an existing compatible host (HOST_PYTHON=/path/to/python)
 	@test -n "$(HOST_PYTHON)" || { echo 'Set HOST_PYTHON to the Service environment Python'; exit 1; }
-	uv pip install --python "$(HOST_PYTHON)" --reinstall-package a13n-channels "$(WHEEL)"
+	$(build_for_install); \
+	uv pip install --python "$(HOST_PYTHON)" --reinstall-package a13n-channels "$$build_dir"/*.whl

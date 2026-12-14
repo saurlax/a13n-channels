@@ -1,35 +1,19 @@
 """Exercise the installed distribution, never a sys.path-injected source tree."""
 
-import asyncio
-import tomllib
 from importlib import metadata, resources
-from pathlib import Path
 
 from a13n_service.app_definitions import discover_apps
-from packaging.version import Version
 
 
 def test_entry_point_discovery_and_packaged_frontend():
     installed = metadata.distribution("a13n-channels")
-    entry = next(item for item in installed.entry_points if item.group == "a13n_service.app_plugins")
-    app = entry.load()()
-    assert entry.name == app.app_id == "saurlax.channels"
-    project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
-    assert Version(installed.version) == Version(project["version"])
-    assert any(item.distribution == installed.name and item.app_id == app.app_id for item in discover_apps())
-    assert app.frontend is not None and app.frontend.bridge == 1
-    root = resources.files(app.frontend.package).joinpath(app.frontend.directory)
-    script = root.joinpath(app.frontend.entry).read_text()
+    discovered = next(item for item in discover_apps() if item.app_id == "saurlax.channels")
+    assert discovered.distribution == installed.name
+    assert discovered.version == installed.version
+    frontend = discovered.definition.frontend
+    assert frontend is not None and frontend.bridge == 1
+    root = resources.files(frontend.package).joinpath(frontend.directory)
+    script = root.joinpath(frontend.entry).read_text()
     assert "@a13n/console" in script
     assert "createRoot" not in script and "react/jsx-runtime" not in script
     assert root.joinpath("index.css").read_text()
-
-
-def test_qq_accounts_are_unconfigured_before_startup():
-    installed = metadata.distribution("a13n-channels")
-    entry = next(item for item in installed.entry_points if item.group == "a13n_service.app_plugins")
-    app = entry.load()()
-    route = next(route for router in app.routers for route in router.routes if route.name == "list_qq_accounts")
-    result = asyncio.run(route.endpoint(workspace_id="wsp_test"))
-    assert result.model_dump() == {"configured": False, "accounts": []}
-    assert route.path == "/api/v1/apps/saurlax.channels/qq/accounts"

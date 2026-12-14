@@ -1,6 +1,6 @@
 [project]
 name = "a13n-channels"
-version = "0.6.38"
+dynamic = ["version"]
 description = "Channels"
 readme = "README.md"
 license-files = ["frontend/src/icons/NOTICE.md"]
@@ -23,8 +23,11 @@ dependencies = [
 "saurlax.channels.delivery" = "a13n_channels.tools:DeliveryToolFactory"
 
 [build-system]
-requires = ["hatchling>=1.27,<2"]
+requires = ["hatchling>=1.27,<2", "hatch-vcs>=0.4,<1"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/a13n_channels"]
@@ -33,11 +36,14 @@ packages = ["src/a13n_channels"]
 "src/a13n_channels/static" = "a13n_channels/static"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "frontend", "tests", "scripts", "README.md", "Makefile", ".python-version", ".service-ref"]
+include = ["src", "frontend", "tests", "README.md", "Makefile", ".python-version", ".service-ref"]
 exclude = ["frontend/node_modules"]
 
 [tool.hatch.build.targets.sdist.force-include]
 "src/a13n_channels/static" = "src/a13n_channels/static"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 
 [tool.uv.workspace]
 members = []
