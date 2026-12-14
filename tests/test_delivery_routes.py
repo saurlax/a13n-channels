@@ -727,7 +727,12 @@ def test_mention_filter_preserves_source_priority_and_rechecks_queued_messages(t
 
 @pytest.mark.parametrize(
     ("output", "expected"),
-    [('{"wake": false}', "filtered"), ('{"wake": "true"}', "failed"), ('{"wake": true}', "queued")],
+    [
+        ({"wake": False}, "filtered"),
+        ({"wake": "true"}, "failed"),
+        ({"wake": True}, "queued"),
+        ('{"wake": true}', "queued"),
+    ],
 )
 def test_wake_filter_runs_before_the_main_agent(output, expected, tmp_path, monkeypatch, published_agent):
     async def exercise():
@@ -782,7 +787,10 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, tmp_path, monk
         await deliveries.advance((await jobs())[0], account, routes)
         assert submitted[0][0].agent_id == route.wake_agent_id
         assert submitted[0][0].payload.content[0].text.endswith(f"\n\n{group.sender_id}: {group.text}")
-        assert submitted[0][0].options.overrides.output_spec.schema_ is None
+        schema = submitted[0][0].options.overrides.output_spec.schema_
+        assert schema["properties"] == {"wake": {"type": "boolean"}}
+        assert schema["required"] == ["wake"]
+        assert schema["additionalProperties"] is False
         assert (await jobs())[0]["status"] == "wake_submitted"
         await deliveries.advance((await jobs())[0], account, routes)
         assert (await jobs())[0]["status"] == expected
