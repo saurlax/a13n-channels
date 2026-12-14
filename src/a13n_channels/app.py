@@ -1,12 +1,9 @@
 """Workspace channel management and outbound listeners."""
 
 import asyncio
-import fcntl
 import json
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
 from typing import Annotated
 
 import httpx
@@ -19,7 +16,6 @@ from a13n_service.infra.ids import new_object_id
 from a13n_service.resources.agents import service as agents
 from a13n_service.runs import threads
 from a13n_service.runs.runtime import Runtime
-from a13n_service.settings import Section
 from a13n_service.tenancy.access import WorkspaceScope, workspace_scope
 from a13n_service.tenancy.app_plugins import app_router, policy
 from a13n_service.tenancy.authorize import authorize
@@ -28,7 +24,7 @@ from a13n_service.tenancy.tables import OrganizationRow, WorkspaceRow
 from fastapi import Query
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from websockets.exceptions import WebSocketException
 
 from a13n_channels.accounts import Accounts
@@ -61,23 +57,18 @@ from a13n_channels.channels.weixin import (
     start_pairing,
 )
 from a13n_channels.connector_accounts import ConnectorDescription, ConnectorInput, save_account
+from a13n_channels.database import APP_ID, Record, database
 from a13n_channels.delivery import Deliveries
 from a13n_channels.messages import ChannelMessage, TextReply, message_table
 from a13n_channels.routing import RouteInput
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY, ChannelToolFactory
 
-APP_ID = "saurlax.channels"
-SETTINGS = "channels"
 LEGACY_CONVERSATION_KINDS = {
     "qq": QQ_CONVERSATION_KINDS,
     "weixin": (WEIXIN_CONVERSATION_KIND,),
     "github": GITHUB_KINDS,
     "github_app": GITHUB_KINDS,
 }
-
-
-class ChannelsSettings(Section):
-    state_path: Path | None = None
 
 
 class QQEdit(BaseModel):
@@ -128,14 +119,14 @@ class ChannelsRuntime:
         self.qq_probes: set[str] = set()
         self.deliveries = Deliveries(store, runtime, self.send_reply)
 
-    def view(self, row: sqlite3.Row) -> QQAccount:
+    def view(self, row: Record) -> QQAccount:
         return QQAccount(
             id=row["id"], name=row["name"], app_id=row["app_id"], state=self.status.get(row["id"], "inactive")
         )
 
-    async def _enabled_accounts(self) -> dict[str, sqlite3.Row]:
+    async def _enabled_accounts(self) -> dict[str, Record]:
         rows = await self.store.query("""
-            SELECT * FROM channel_accounts WHERE generation IS NOT NULL
+            SELECT * FROM @channel_accounts WHERE generation IS NOT NULL
         """)
         if not rows:
             return {}
@@ -203,7 +194,7 @@ class ChannelsRuntime:
             await asyncio.gather(*tasks, return_exceptions=True)
             self.connectors.clear()
 
-    def _listen(self, row: sqlite3.Row, subscriptions: set[str] | None = None) -> asyncio.Task:
+    def _listen(self, row: Record, subscriptions: set[str] | None = None) -> asyncio.Task:
         channel_id = row["id"]
 
         def status(state: str) -> None:
@@ -253,7 +244,7 @@ class ChannelsRuntime:
 
     async def send_reply(
         self,
-        account: sqlite3.Row,
+        account: Record,
         message_id: str,
         text: str | None,
         *,
@@ -266,7 +257,7 @@ class ChannelsRuntime:
         if account["platform"] == "qq":
             credentials = self.store.credentials(account)
             source = await self.store.query(
-                """UPDATE qq_messages SET reply_sequence = reply_sequence + 1
+                """UPDATE @qq_messages SET reply_sequence = reply_sequence + 1
                    WHERE channel_id = ? AND account_id = ? AND message_id = ? RETURNING payload, reply_sequence""",
                 channel_id,
                 credentials.app_id,
@@ -313,8 +304,8 @@ class ChannelsRuntime:
 
         if account["platform"] in ADAPTERS:
             rows = await self.store.query(
-                """SELECT message.payload, message.context FROM connector_messages AS message
-                   JOIN connector_accounts AS account ON account.id = message.channel_id
+                """SELECT message.payload, message.context FROM @connector_messages AS message
+                   JOIN @connector_accounts AS account ON account.id = message.channel_id
                    WHERE message.channel_id = ? AND message.account_id = ? AND message.message_id = ?
                    AND account.credentials = ?""",
                 channel_id,
@@ -354,7 +345,7 @@ class ChannelsRuntime:
 
         if account["platform"] in {"github", "github_app"}:
             rows = await self.store.query(
-                "SELECT payload FROM github_messages WHERE channel_id = ? AND account_id = ? AND message_id = ?",
+                "SELECT payload FROM @github_messages WHERE channel_id = ? AND account_id = ? AND message_id = ?",
                 channel_id,
                 account["app_id"],
                 message_id,
@@ -375,7 +366,7 @@ class ChannelsRuntime:
                 raise ServiceError("unavailable", "GitHub did not confirm the comment.") from None
 
         source = await self.store.query(
-            "SELECT payload, context FROM weixin_messages WHERE channel_id = ? AND account_id = ? AND message_id = ?",
+            "SELECT payload, context FROM @weixin_messages WHERE channel_id = ? AND account_id = ? AND message_id = ?",
             channel_id,
             account["app_id"],
             message_id,
@@ -400,7 +391,7 @@ class ChannelsRuntime:
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise ServiceError("unavailable", "Weixin did not confirm the reply.") from None
 
-    def channel_view(self, row: sqlite3.Row) -> ChannelAccount:
+    def channel_view(self, row: Record) -> ChannelAccount:
         default = "login_required" if row["platform"] == "weixin" and not row["account_id"] else "inactive"
         return ChannelAccount(
             id=row["id"],
@@ -423,46 +414,38 @@ def definition() -> AppDefinition:
     @asynccontextmanager
     async def open_channels(runtime: Runtime) -> AsyncIterator[None]:
         nonlocal channels
-        path = runtime.settings.extensions.get(SETTINGS, ChannelsSettings()).state_path
-        if path is None:
-            yield
-            return
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with path.with_suffix(path.suffix + ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            store = Accounts(path, runtime.keys)
-            await store.initialize()
-            async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as http:
-                active = ChannelsRuntime(runtime, store, http)
-                factories = [runtime.plugins.require(key) for key in (FACTORY_KEY, DELIVERY_FACTORY_KEY)]
+        store = Accounts(runtime.storage, runtime.keys)
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as http:
+            active = ChannelsRuntime(runtime, store, http)
+            factories = [runtime.plugins.require(key) for key in (FACTORY_KEY, DELIVERY_FACTORY_KEY)]
+            for factory in factories:
+                assert isinstance(factory, ChannelToolFactory)
+                factory.channels = active
+            channels = active
+            supervisor = runtime.tasks.start(active.serve(), name="channels-listeners", service=True)
+            delivery = runtime.tasks.start(
+                active.deliveries.run(active._enabled_accounts),
+                name="channels-delivery",
+                service=True,
+            )
+            tasks = (supervisor, delivery)
+            try:
+                yield
+            finally:
                 for factory in factories:
-                    assert isinstance(factory, ChannelToolFactory)
-                    factory.channels = active
-                channels = active
-                supervisor = runtime.tasks.start(active.serve(), name="channels-listeners", service=True)
-                delivery = runtime.tasks.start(
-                    active.deliveries.run(active._enabled_accounts),
-                    name="channels-delivery",
-                    service=True,
-                )
-                tasks = (supervisor, delivery)
-                try:
-                    yield
-                finally:
-                    for factory in factories:
-                        factory.channels = None
-                    channels = None
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    await active.qq_scans.close()
+                    factory.channels = None
+                channels = None
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await active.qq_scans.close()
 
     async def startup(runtime: Runtime, stack: AsyncExitStack) -> None:
         await stack.enter_async_context(open_channels(runtime))
 
     def require_channels() -> ChannelsRuntime:
         if channels is None:
-            raise ServiceError("unavailable", "Channels storage is not configured.")
+            raise ServiceError("unavailable", "Channels is unavailable.")
         return channels
 
     async def writable_scope(runtime: Runtime, actor: Actor, workspace_id: str) -> WorkspaceScope:
@@ -474,7 +457,7 @@ def definition() -> AppDefinition:
         if channels is None:
             return ChannelList(configured=False, accounts=[])
         rows = await channels.store.query(
-            """SELECT id, name, app_id AS account_id, platform FROM channel_accounts
+            """SELECT id, name, app_id AS account_id, platform FROM @channel_accounts
                WHERE workspace_id = ? ORDER BY name, id""",
             workspace_id,
         )
@@ -532,7 +515,7 @@ def definition() -> AppDefinition:
         await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
         rows = await active.store.query(
-            "DELETE FROM connector_accounts WHERE id = ? AND workspace_id = ? AND platform = ? RETURNING id",
+            "DELETE FROM @connector_accounts WHERE id = ? AND workspace_id = ? AND platform = ? RETURNING id",
             channel_id,
             workspace_id,
             platform,
@@ -549,7 +532,7 @@ def definition() -> AppDefinition:
         attention = {
             row["route_id"]: row["count"]
             for row in await channels.store.query(
-                """SELECT route_id, count(*) AS count FROM channel_deliveries
+                """SELECT route_id, count(*) AS count FROM @channel_deliveries
                    WHERE workspace_id = ? AND (status IN ('failed', 'unknown')
                        OR (status IN ('wake_queued', 'wake_submitted', 'queued', 'submitted') AND error IS NOT NULL))
                    GROUP BY route_id""",
@@ -593,15 +576,15 @@ def definition() -> AppDefinition:
     async def route_sources(workspace_id: WorkspaceId, channel_id: ChannelId, kind: str) -> list[dict[str, str]]:
         active = require_channels()
         accounts = await active.store.query(
-            "SELECT platform, app_id FROM channel_accounts WHERE workspace_id = ? AND id = ?", workspace_id, channel_id
+            "SELECT platform, app_id FROM @channel_accounts WHERE workspace_id = ? AND id = ?", workspace_id, channel_id
         )
         if not accounts:
             return []
         account = accounts[0]
         rows = await active.store.query(
-            f"""SELECT json_extract(payload, '$.conversation_id') AS id FROM {message_table(account["platform"])}
-                WHERE channel_id = ? AND account_id = ? AND json_extract(payload, '$.kind') = ?
-                GROUP BY id ORDER BY max(rowid) DESC LIMIT 100""",
+            f"""SELECT (CAST(payload AS jsonb) ->> 'conversation_id') AS id FROM @{message_table(account["platform"])}
+                WHERE channel_id = ? AND account_id = ? AND (CAST(payload AS jsonb) ->> 'kind') = ?
+                GROUP BY id ORDER BY max(sequence) DESC LIMIT 100""",
             channel_id,
             account["app_id"],
             kind,
@@ -690,7 +673,7 @@ def definition() -> AppDefinition:
         previous = None
         if channel_id:
             rows = await active.store.query(
-                "SELECT * FROM github_accounts WHERE id = ? AND workspace_id = ? AND platform = ?",
+                "SELECT * FROM @github_accounts WHERE id = ? AND workspace_id = ? AND platform = ?",
                 channel_id,
                 workspace_id,
                 platform,
@@ -725,7 +708,7 @@ def definition() -> AppDefinition:
         try:
             if previous:
                 rows = await active.store.query(
-                    """UPDATE github_accounts SET credentials = ?, cursor = ?
+                    """UPDATE @github_accounts SET credentials = ?, cursor = ?
                        WHERE id = ? AND workspace_id = ? AND credentials = ?
                        RETURNING id, name, app_id AS account_id, platform""",
                     credentials,
@@ -738,7 +721,7 @@ def definition() -> AppDefinition:
                     raise ServiceError("conflict", "The GitHub account changed. Reopen the editor and retry.")
             else:
                 rows = await active.store.query(
-                    """INSERT INTO github_accounts VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """INSERT INTO @github_accounts VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                        RETURNING id, name, app_id AS account_id, platform""",
                     channel_id,
                     scope.organization_id,
@@ -749,7 +732,7 @@ def definition() -> AppDefinition:
                     credentials,
                     stamp(),
                 )
-        except sqlite3.IntegrityError:
+        except IntegrityError:
             raise ServiceError("conflict", "This GitHub identity is already connected in the workspace.") from None
         active.changed.set()
         return active.channel_view(rows[0])
@@ -759,7 +742,7 @@ def definition() -> AppDefinition:
         if channels is None:
             return QQAccounts(configured=False, accounts=[])
         rows = await channels.store.query(
-            "SELECT * FROM qq_accounts WHERE workspace_id = ? ORDER BY name, id", workspace_id
+            "SELECT * FROM @qq_accounts WHERE workspace_id = ? ORDER BY name, id", workspace_id
         )
         return QQAccounts(configured=True, accounts=[channels.view(row) for row in rows])
 
@@ -770,7 +753,7 @@ def definition() -> AppDefinition:
         secret = active.store.encrypt(scope.organization_id, channel_id, body)
         try:
             rows = await active.store.query(
-                "INSERT INTO qq_accounts VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                "INSERT INTO @qq_accounts VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *",
                 channel_id,
                 scope.organization_id,
                 scope.workspace_id,
@@ -779,7 +762,7 @@ def definition() -> AppDefinition:
                 secret,
                 body.qq_intents,
             )
-        except sqlite3.IntegrityError:
+        except IntegrityError:
             raise ServiceError("conflict", "This QQ AppID is already registered.") from None
         active.changed.set()
         return active.view(rows[0])
@@ -798,10 +781,10 @@ def definition() -> AppDefinition:
         active.qq_probes.add(app_id)
         try:
             if channel_id is not None and not await active.store.query(
-                "SELECT id FROM qq_accounts WHERE id = ? AND workspace_id = ?", channel_id, scope.workspace_id
+                "SELECT id FROM @qq_accounts WHERE id = ? AND workspace_id = ?", channel_id, scope.workspace_id
             ):
                 raise not_found("qq_channel", channel_id)
-            registered = await active.store.query("SELECT id FROM qq_accounts WHERE app_id = ?", app_id)
+            registered = await active.store.query("SELECT id FROM @qq_accounts WHERE app_id = ?", app_id)
             if registered and registered[0]["id"] != channel_id:
                 raise ServiceError("conflict", "This QQ AppID is already registered.")
             probe = QQConnection(
@@ -948,7 +931,7 @@ def definition() -> AppDefinition:
 
     async def update_qq(active: ChannelsRuntime, scope: WorkspaceScope, channel_id: str, body: QQEdit) -> QQAccount:
         rows = await active.store.query(
-            "SELECT * FROM qq_accounts WHERE id = ? AND workspace_id = ?", channel_id, scope.workspace_id
+            "SELECT * FROM @qq_accounts WHERE id = ? AND workspace_id = ?", channel_id, scope.workspace_id
         )
         if not rows:
             raise not_found("qq_channel", channel_id)
@@ -965,7 +948,7 @@ def definition() -> AppDefinition:
         secret = active.store.encrypt(scope.organization_id, channel_id, QQSecret(app_secret=body.app_secret))
         try:
             updated = await active.store.query(
-                """UPDATE qq_accounts SET app_id = ?, app_secret = ?
+                """UPDATE @qq_accounts SET app_id = ?, app_secret = ?
                    WHERE id = ? AND workspace_id = ? AND app_secret = ? RETURNING *""",
                 app_id,
                 secret,
@@ -973,7 +956,7 @@ def definition() -> AppDefinition:
                 scope.workspace_id,
                 current["app_secret"],
             )
-        except sqlite3.IntegrityError:
+        except IntegrityError:
             raise ServiceError("conflict", "This QQ AppID is already registered.") from None
         if not updated:
             raise ServiceError("conflict", "The channel changed. Reopen it before editing.")
@@ -992,7 +975,7 @@ def definition() -> AppDefinition:
         await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
         rows = await active.store.query(
-            "DELETE FROM qq_accounts WHERE id = ? AND workspace_id = ? RETURNING id",
+            "DELETE FROM @qq_accounts WHERE id = ? AND workspace_id = ? RETURNING id",
             channel_id,
             workspace_id,
         )
@@ -1004,9 +987,9 @@ def definition() -> AppDefinition:
     async def messages(channel_id: ChannelId, workspace_id: WorkspaceId) -> list[ChannelMessage]:
         active = require_channels()
         rows = await active.store.query(
-            """SELECT payload FROM qq_accounts LEFT JOIN qq_messages
-                 ON qq_accounts.id = qq_messages.channel_id AND qq_accounts.app_id = qq_messages.account_id
-               WHERE qq_accounts.id = ? AND workspace_id = ? ORDER BY qq_messages.rowid DESC LIMIT 50""",
+            """SELECT payload FROM @qq_accounts LEFT JOIN @qq_messages
+                 ON @qq_accounts.id = @qq_messages.channel_id AND @qq_accounts.app_id = @qq_messages.account_id
+               WHERE @qq_accounts.id = ? AND workspace_id = ? ORDER BY @qq_messages.sequence DESC LIMIT 50""",
             channel_id,
             workspace_id,
         )
@@ -1026,7 +1009,7 @@ def definition() -> AppDefinition:
         scope = await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
         rows = await active.store.query(
-            """SELECT *, 'qq' AS platform FROM qq_accounts WHERE id = ? AND workspace_id = ? AND organization_id = ?""",
+            """SELECT *, 'qq' AS platform FROM @qq_accounts WHERE id = ? AND workspace_id = ? AND organization_id = ?""",
             channel_id,
             workspace_id,
             scope.organization_id,
@@ -1035,9 +1018,9 @@ def definition() -> AppDefinition:
             raise not_found("qq_channel", channel_id)
         return {"message_id": await active.send_reply(rows[0], message_id, body.text, rich=body.rich)}
 
-    async def weixin_account(active: ChannelsRuntime, channel_id: str, workspace_id: str) -> sqlite3.Row:
+    async def weixin_account(active: ChannelsRuntime, channel_id: str, workspace_id: str) -> Record:
         rows = await active.store.query(
-            "SELECT *, bot_id AS app_id, 'weixin' AS platform FROM weixin_accounts WHERE id = ? AND workspace_id = ?",
+            "SELECT *, bot_id AS app_id, 'weixin' AS platform FROM @weixin_accounts WHERE id = ? AND workspace_id = ?",
             channel_id,
             workspace_id,
         )
@@ -1053,7 +1036,7 @@ def definition() -> AppDefinition:
         active = require_channels()
         channel_id = new_object_id("wx")
         rows = await active.store.query(
-            """INSERT INTO weixin_accounts (id, organization_id, workspace_id, name) VALUES (?, ?, ?, ?)
+            """INSERT INTO @weixin_accounts (id, organization_id, workspace_id, name) VALUES (?, ?, ?, ?)
                RETURNING id, name, bot_id AS account_id, 'weixin' AS platform""",
             channel_id,
             scope.organization_id,
@@ -1167,7 +1150,7 @@ def definition() -> AppDefinition:
             try:
                 if channel_id is None:
                     updated = await active.store.query(
-                        """INSERT INTO weixin_accounts (id, organization_id, workspace_id, name, bot_id, credentials)
+                        """INSERT INTO @weixin_accounts (id, organization_id, workspace_id, name, bot_id, credentials)
                            VALUES (?, ?, ?, ?, ?, ?) RETURNING id""",
                         account_id,
                         scope.organization_id,
@@ -1178,9 +1161,9 @@ def definition() -> AppDefinition:
                     )
                 else:
                     updated = await active.store.query(
-                        """UPDATE weixin_accounts SET cursor = CASE WHEN bot_id = ? THEN cursor ELSE '' END,
+                        """UPDATE @weixin_accounts SET cursor = CASE WHEN bot_id = ? THEN cursor ELSE '' END,
                                bot_id = ?, credentials = ?
-                           WHERE id = ? AND workspace_id = ? AND credentials IS ? RETURNING id""",
+                           WHERE id = ? AND workspace_id = ? AND credentials IS NOT DISTINCT FROM ? RETURNING id""",
                         credentials.bot_id,
                         credentials.bot_id,
                         sealed,
@@ -1188,7 +1171,7 @@ def definition() -> AppDefinition:
                         workspace_id,
                         login.expected,
                     )
-            except sqlite3.IntegrityError:
+            except IntegrityError:
                 if active.pairings.get(key) is login:
                     active.pairings.pop(key)
                 raise ServiceError("conflict", "This Weixin bot is already registered.") from None
@@ -1231,7 +1214,7 @@ def definition() -> AppDefinition:
         await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
         rows = await active.store.query(
-            "DELETE FROM weixin_accounts WHERE id = ? AND workspace_id = ? RETURNING id", channel_id, workspace_id
+            "DELETE FROM @weixin_accounts WHERE id = ? AND workspace_id = ? RETURNING id", channel_id, workspace_id
         )
         if not rows:
             raise not_found("weixin_channel", channel_id)
@@ -1243,7 +1226,7 @@ def definition() -> AppDefinition:
         active = require_channels()
         account = await weixin_account(active, channel_id, workspace_id)
         rows = await active.store.query(
-            "SELECT payload FROM weixin_messages WHERE channel_id = ? AND account_id = ? ORDER BY rowid DESC LIMIT 50",
+            "SELECT payload FROM @weixin_messages WHERE channel_id = ? AND account_id = ? ORDER BY sequence DESC LIMIT 50",
             channel_id,
             account["bot_id"],
         )
@@ -1291,7 +1274,7 @@ def definition() -> AppDefinition:
         await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
         rows = await active.store.query(
-            "DELETE FROM github_accounts WHERE id = ? AND workspace_id = ? AND platform = ? RETURNING id",
+            "DELETE FROM @github_accounts WHERE id = ? AND workspace_id = ? AND platform = ? RETURNING id",
             channel_id,
             workspace_id,
             platform,
@@ -1305,7 +1288,7 @@ def definition() -> AppDefinition:
         name="Channels",
         factory_keys=frozenset({FACTORY_KEY, DELIVERY_FACTORY_KEY}),
         routers=(router,),
-        settings={SETTINGS: ChannelsSettings},
         startup=startup,
+        database=database,
         frontend=Frontend("a13n_channels", "static", entry="index.js", styles=("index.css",)),
     )

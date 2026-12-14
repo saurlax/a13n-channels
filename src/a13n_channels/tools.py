@@ -116,13 +116,13 @@ async def active_run(session, ctx: RunContext[AgentContext]):
 async def read_messages(store, account, kind: str, conversation_id: str, limit: int, before_id: str | None = None):
     table = message_table(account["platform"])
     rows = await store.query(
-        f"""SELECT payload FROM {table} WHERE channel_id = ? AND account_id = ?
-            AND json_extract(payload, '$.kind') = ? AND json_extract(payload, '$.conversation_id') = ?
-            AND (? IS NULL OR rowid < (
-                SELECT rowid FROM {table} WHERE channel_id = ? AND account_id = ? AND message_id = ?
-                AND json_extract(payload, '$.kind') = ? AND json_extract(payload, '$.conversation_id') = ?
+        f"""SELECT payload FROM @{table} WHERE channel_id = ? AND account_id = ?
+            AND (CAST(payload AS jsonb) ->> 'kind') = ? AND (CAST(payload AS jsonb) ->> 'conversation_id') = ?
+            AND (CAST(? AS text) IS NULL OR sequence < (
+                SELECT sequence FROM @{table} WHERE channel_id = ? AND account_id = ? AND message_id = ?
+                AND (CAST(payload AS jsonb) ->> 'kind') = ? AND (CAST(payload AS jsonb) ->> 'conversation_id') = ?
             ))
-            ORDER BY rowid DESC LIMIT ?""",
+            ORDER BY sequence DESC LIMIT ?""",
         account["id"],
         account["app_id"],
         kind,
@@ -143,9 +143,9 @@ async def read_messages(store, account, kind: str, conversation_id: str, limit: 
 
 async def history_message(store, account, kind: str, conversation_id: str, message_id: str) -> dict:
     rows = await store.query(
-        f"""SELECT payload FROM {message_table(account["platform"])}
+        f"""SELECT payload FROM @{message_table(account["platform"])}
            WHERE channel_id = ? AND account_id = ? AND message_id = ?
-             AND json_extract(payload, '$.kind') = ? AND json_extract(payload, '$.conversation_id') = ?""",
+             AND (CAST(payload AS jsonb) ->> 'kind') = ? AND (CAST(payload AS jsonb) ->> 'conversation_id') = ?""",
         account["id"],
         account["app_id"],
         message_id,
@@ -269,7 +269,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
     async def accounts(self, ctx: RunContext[AgentContext], *, sending: bool = False):
         active = self.factory.channels
         if active is None:
-            raise ModelRetry("Channels is not configured on this Service.")
+            raise ModelRetry("Channels is unavailable.")
         async with short_session(active.host.storage) as session:
             run = await active_run(session, ctx)
             scope = WorkspaceScope(run.organization_id, run.workspace_id)
@@ -293,7 +293,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
                 raise ModelRetry(error.message) from None
         rows = await active.store.query(
             """SELECT id, name, app_id, organization_id, app_secret, intents, platform
-               FROM channel_accounts WHERE workspace_id = ? AND organization_id = ? AND app_id IS NOT NULL
+               FROM @channel_accounts WHERE workspace_id = ? AND organization_id = ? AND app_id IS NOT NULL
                ORDER BY name, id""",
             scope.workspace_id,
             scope.organization_id,
@@ -317,11 +317,11 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
         """List recent conversations for an allowed channel. Use the returned kind and conversation ID to read messages."""
         active, account = await self.account(ctx, channel_id)
         rows = await active.store.query(
-            f"""SELECT json_extract(payload, '$.kind') AS kind,
-                       json_extract(payload, '$.conversation_id') AS conversation_id,
-                       max(json_extract(payload, '$.timestamp')) AS latest_at
-                FROM {message_table(account["platform"])} WHERE channel_id = ? AND account_id = ?
-                GROUP BY kind, conversation_id ORDER BY max(rowid) DESC LIMIT ?""",
+            f"""SELECT (CAST(payload AS jsonb) ->> 'kind') AS kind,
+                       (CAST(payload AS jsonb) ->> 'conversation_id') AS conversation_id,
+                       max((CAST(payload AS jsonb) ->> 'timestamp')) AS latest_at
+                FROM @{message_table(account["platform"])} WHERE channel_id = ? AND account_id = ?
+                GROUP BY kind, conversation_id ORDER BY max(sequence) DESC LIMIT ?""",
             account["id"],
             account["app_id"],
             limit,
@@ -435,7 +435,7 @@ class ChannelTools(AbstractHarnessPlugin):
     async def source(self, ctx: RunContext[AgentContext], message_id: str | None = None, *, from_trigger: bool = False):
         active = self.factory.channels
         if active is None:
-            raise ModelRetry("Channels is not configured on this Service.")
+            raise ModelRetry("Channels is unavailable.")
         async with short_session(active.host.storage) as session:
             run = await active_run(session, ctx)
             origins = [run.id]
@@ -461,9 +461,9 @@ class ChannelTools(AbstractHarnessPlugin):
             raise ModelRetry("Channel tools require a run with a channel delivery.")
         placeholders = ", ".join("?" for _ in keys)
         rows = await active.store.query(
-            f"""SELECT * FROM channel_deliveries WHERE tool_key IN ({placeholders})
+            f"""SELECT * FROM @channel_deliveries WHERE tool_key IN ({placeholders})
                 AND workspace_id = ? AND agent_id = ? AND status IN ('queued', 'submitted')
-                AND (? IS NULL OR message_id = ?) ORDER BY rowid DESC LIMIT 2""",
+                AND (CAST(? AS text) IS NULL OR message_id = ?) ORDER BY sequence DESC LIMIT 2""",
             *keys,
             workspace_id,
             agent_id,
@@ -480,7 +480,7 @@ class ChannelTools(AbstractHarnessPlugin):
             raise ModelRetry("The channel account is unavailable.")
         platform = account["platform"]
         rows = await active.store.query(
-            f"SELECT payload FROM {message_table(platform)} WHERE channel_id = ? AND account_id = ? AND message_id = ?",
+            f"SELECT payload FROM @{message_table(platform)} WHERE channel_id = ? AND account_id = ? AND message_id = ?",
             job["channel_id"],
             job["account_id"],
             job["message_id"],
@@ -595,16 +595,16 @@ class ChannelTools(AbstractHarnessPlugin):
         )
         call_id = sha256(ctx.tool_call_id.encode()).hexdigest()
         claimed = await active.store.query(
-            """INSERT OR IGNORE INTO channel_sends (delivery_id, call_id, text, status)
-               SELECT id, ?, ?, 'sending' FROM channel_deliveries
-               WHERE id = ? AND status IN ('queued', 'submitted') RETURNING status""",
+            """INSERT INTO @channel_sends (delivery_id, call_id, text, status)
+               SELECT id, ?, ?, 'sending' FROM @channel_deliveries
+               WHERE id = ? AND status IN ('queued', 'submitted') ON CONFLICT DO NOTHING RETURNING status""",
             call_id,
             recorded,
             job["id"],
         )
         if not claimed:
             existing = await active.store.query(
-                "SELECT text, status, message_id FROM channel_sends WHERE delivery_id = ? AND call_id = ?",
+                "SELECT text, status, message_id FROM @channel_sends WHERE delivery_id = ? AND call_id = ?",
                 job["id"],
                 call_id,
             )
@@ -634,7 +634,7 @@ class ChannelTools(AbstractHarnessPlugin):
                     reference_id = reference_message_id
         except ModelRetry:
             await active.store.query(
-                "DELETE FROM channel_sends WHERE delivery_id = ? AND call_id = ? AND status = 'sending'",
+                "DELETE FROM @channel_sends WHERE delivery_id = ? AND call_id = ? AND status = 'sending'",
                 job["id"],
                 call_id,
             )
@@ -653,14 +653,14 @@ class ChannelTools(AbstractHarnessPlugin):
         except ServiceError as error:
             status = "unknown" if error.code == "unavailable" else "failed"
             await active.store.query(
-                "UPDATE channel_sends SET status = ? WHERE delivery_id = ? AND call_id = ?",
+                "UPDATE @channel_sends SET status = ? WHERE delivery_id = ? AND call_id = ?",
                 status,
                 job["id"],
                 call_id,
             )
             return {"status": status, "message": error.message}
         await active.store.query(
-            "UPDATE channel_sends SET status = 'sent', message_id = ? WHERE delivery_id = ? AND call_id = ?",
+            "UPDATE @channel_sends SET status = 'sent', message_id = ? WHERE delivery_id = ? AND call_id = ?",
             sent,
             job["id"],
             call_id,

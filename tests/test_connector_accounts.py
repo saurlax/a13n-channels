@@ -16,10 +16,9 @@ from a13n_channels.connector_accounts import ConnectorInput, save_account
 from a13n_channels.routing import RouteInput
 
 
-def test_connector_uses_shared_accounts_ingestion_and_reply(tmp_path, monkeypatch):
+def test_connector_uses_shared_accounts_ingestion_and_reply(channel_storage, monkeypatch):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         host = SimpleNamespace(
             settings=SimpleNamespace(extensions={}), tasks=SimpleNamespace(start=asyncio.create_task)
         )
@@ -74,17 +73,17 @@ def test_connector_uses_shared_accounts_ingestion_and_reply(tmp_path, monkeypatc
                 principal_id="owner",
                 create=True,
             )
-            (account,) = await store.query("SELECT * FROM channel_accounts WHERE id = ?", view.id)
+            (account,) = await store.query("SELECT * FROM @channel_accounts WHERE id = ?", view.id)
             assert "credential" not in account["credentials"]
             await runtime._listen(account)
-            (message,) = await store.query("SELECT * FROM connector_messages")
+            (message,) = await store.query("SELECT * FROM @connector_messages")
             assert "private-token" not in message["payload"] and "private-token" not in message["context"]
-            (delivery,) = await store.query("SELECT message_id FROM channel_deliveries")
+            (delivery,) = await store.query("SELECT message_id FROM @channel_deliveries")
             assert delivery["message_id"] == "test"
-            (cursor,) = await store.query("SELECT cursor FROM connector_accounts")
+            (cursor,) = await store.query("SELECT cursor FROM @connector_accounts")
             assert cursor["cursor"] == "2"
             assert await store.rename(scope.workspace_id, view.id, "Renamed connector")
-            (renamed,) = await store.query("SELECT * FROM channel_accounts WHERE id = ?", view.id)
+            (renamed,) = await store.query("SELECT * FROM @channel_accounts WHERE id = ?", view.id)
             assert (renamed["name"], renamed["credentials"], renamed["cursor"]) == (
                 "Renamed connector",
                 account["credentials"],
@@ -99,17 +98,16 @@ def test_connector_uses_shared_accounts_ingestion_and_reply(tmp_path, monkeypatc
             with pytest.raises(ServiceError):
                 await runtime.send_reply(account, "test", "Stale reply")
             assert len(replies) == 1
-            await store.query("DELETE FROM connector_accounts WHERE id = ?", view.id)
-            assert not await store.query("SELECT 1 FROM connector_messages")
-            assert not await store.query("SELECT 1 FROM channel_deliveries")
+            await store.query("DELETE FROM @connector_accounts WHERE id = ?", view.id)
+            assert not await store.query("SELECT 1 FROM @connector_messages")
+            assert not await store.query("SELECT 1 FROM @channel_deliveries")
 
     asyncio.run(exercise())
 
 
-def test_mqtt_subscription_lifecycle_and_reply_route(tmp_path, monkeypatch):
+def test_mqtt_subscription_lifecycle_and_reply_route(channel_storage, monkeypatch):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         host = SimpleNamespace(
             settings=SimpleNamespace(extensions={}), tasks=SimpleNamespace(start=asyncio.create_task)
         )
@@ -123,7 +121,7 @@ def test_mqtt_subscription_lifecycle_and_reply_route(tmp_path, monkeypatch):
             return reader, writer
 
         async def enabled_accounts():
-            return {row["id"]: row for row in await store.query("SELECT * FROM channel_accounts")}
+            return {row["id"]: row for row in await store.query("SELECT * FROM @channel_accounts")}
 
         async def wait_for(check):
             async with asyncio.timeout(2):
@@ -169,7 +167,7 @@ def test_mqtt_subscription_lifecycle_and_reply_route(tmp_path, monkeypatch):
                 packet_id = b"\x00\x15"
                 reader.feed_data(mqtt._packet(0x32, mqtt._field("events/device/input") + packet_id + b"hello"))
                 await wait_for(lambda: mqtt._packet(0x40, packet_id) in writer.frames)
-                (delivery,) = await store.query("SELECT route_id, mqtt_reply_topic FROM channel_deliveries")
+                (delivery,) = await store.query("SELECT route_id, mqtt_reply_topic FROM @channel_deliveries")
                 assert dict(delivery) == {"route_id": "route", "mqtt_reply_topic": "events/override/input"}
 
                 await save(route_body.model_copy(update={"enabled": False}))

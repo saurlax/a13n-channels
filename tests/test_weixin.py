@@ -1,8 +1,7 @@
 import asyncio
 import base64
 import json
-import sqlite3
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -20,7 +19,7 @@ from a13n_channels.messages import TextReply
 
 
 @pytest.mark.parametrize("new_channel", [False, True])
-def test_weixin_pairing_and_text_exchange(monkeypatch, tmp_path, new_channel):
+def test_weixin_pairing_and_text_exchange(monkeypatch, new_channel, channel_storage):
     polled = asyncio.Event()
     wx_token = "fixture-token"
     context = "fixture-context"
@@ -99,16 +98,14 @@ def test_weixin_pairing_and_text_exchange(monkeypatch, tmp_path, new_channel):
     monkeypatch.setattr(app, "short_session", short_session)
     monkeypatch.setattr(app, "workspace_scope", authorize)
     definition = app.definition()
-    state = tmp_path / "channels.sqlite3"
-    settings = SimpleNamespace(extensions={"channels": app.ChannelsSettings(state_path=state)})
     keys = KeyRing(active_key_id="test", keys={"test": SecretStr(base64.b64encode(b"k" * 32).decode())})
     runtime = SimpleNamespace(
-        storage=object(),
-        settings=settings,
+        storage=channel_storage,
         keys=keys,
         tasks=Tasks(),
         plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),
     )
+    store = app.Accounts(channel_storage, keys)
     endpoints = {route.name: route.endpoint for route in definition.routers[0].routes}
 
     async def exercise():
@@ -168,8 +165,8 @@ def test_weixin_pairing_and_text_exchange(monkeypatch, tmp_path, new_channel):
             messages = await endpoints["list_weixin_messages"](account.id, "ws_wx")
             assert [message.text for message in messages] == ["hello"]
             assert context not in messages[0].model_dump_json()
-            wire = state.read_bytes()
-            assert wx_token.encode() not in wire and context.encode() not in wire
+            assert wx_token not in (await store.query("SELECT credentials FROM @weixin_accounts"))[0]["credentials"]
+            assert context not in (await store.query("SELECT context FROM @weixin_messages"))[0]["context"]
             receipt = await endpoints["reply_to_weixin_message"](
                 account.id, TextReply(text="reply"), *workspace, messages[0].id
             )
@@ -177,7 +174,6 @@ def test_weixin_pairing_and_text_exchange(monkeypatch, tmp_path, new_channel):
             assert upstream_starts == 1
             await endpoints["delete_weixin_channel"](account.id, *workspace)
             assert (await endpoints["list_channel_accounts"]("ws_wx")).accounts == []
-            with closing(sqlite3.connect(state)) as db:
-                assert db.execute("SELECT message_id FROM weixin_messages").fetchall() == []
+            assert await store.query("SELECT message_id FROM @weixin_messages") == []
 
     asyncio.run(exercise())

@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import re
-import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -32,6 +31,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from a13n_channels.accounts import Accounts
 from a13n_channels.channels.qq_content import image_type, open_attachment
+from a13n_channels.database import Record
 from a13n_channels.messages import ChannelMessage, message_table
 from a13n_channels.routing import Route, select_route
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY
@@ -74,14 +74,12 @@ def _service_message_body(body: dict[str, object]) -> dict[str, object]:
 
 
 class Deliveries:
-    def __init__(
-        self, store: Accounts, runtime: Runtime, send_reply: Callable[[sqlite3.Row, str, str], Awaitable[str]]
-    ):
+    def __init__(self, store: Accounts, runtime: Runtime, send_reply: Callable[[Record, str, str], Awaitable[str]]):
         self.store = store
         self.runtime = runtime
         self.send_reply = send_reply
 
-    async def actor(self, principal_id: str, account: sqlite3.Row) -> Principal:
+    async def actor(self, principal_id: str, account: Record) -> Principal:
         scope = WorkspaceScope(account["organization_id"], account["workspace_id"])
         async with short_session(self.runtime.storage) as session:
             actor = await principal_for(session, self.runtime.access, principal_id, confinement=scope)
@@ -92,44 +90,44 @@ class Deliveries:
             actor, grants=tuple(replace(grant, verbs=grant.verbs & {"read", "run"}) for grant in actor.grants)
         )
 
-    async def run(self, enabled_accounts: Callable[[], Awaitable[dict[str, sqlite3.Row]]]) -> None:
+    async def run(self, enabled_accounts: Callable[[], Awaitable[dict[str, Record]]]) -> None:
         # Shutdown can leave an external send unconfirmed.
-        await self.store.query("UPDATE channel_sends SET status = 'unknown' WHERE status = 'sending'")
-        await self.store.query("UPDATE channel_deliveries SET status = 'unknown' WHERE status = 'sending'")
+        await self.store.query("UPDATE @channel_sends SET status = 'unknown' WHERE status = 'sending'")
+        await self.store.query("UPDATE @channel_deliveries SET status = 'unknown' WHERE status = 'sending'")
         while True:
             try:
                 due = await self.store.query(
-                    """SELECT 1 FROM channel_deliveries
+                    """SELECT 1 FROM @channel_deliveries
                        WHERE status IN ('wake_queued', 'wake_submitted', 'queued', 'submitted') AND next_at <= ?
                        LIMIT 1""",
                     time.time(),
                 )
                 if due:
                     await self.process(await enabled_accounts())
-            except (sqlite3.Error, ServiceError):
+            except (SQLAlchemyError, ServiceError):
                 log.exception("Channel delivery poll failed")
             await asyncio.sleep(1)
 
-    async def process(self, accounts: dict[str, sqlite3.Row]) -> None:
+    async def process(self, accounts: dict[str, Record]) -> None:
         if not accounts:
             return
         workspaces = sorted({row["workspace_id"] for row in accounts.values()})
         slots = ", ".join("?" for _ in workspaces)
         jobs = await self.store.query(
-            f"""SELECT job.* FROM channel_deliveries job
-                LEFT JOIN channel_route_context_resets reset ON reset.route_id = job.route_id
+            f"""SELECT job.* FROM @channel_deliveries job
+                LEFT JOIN @channel_route_context_resets reset ON reset.route_id = job.route_id
                 WHERE job.workspace_id IN ({slots}) AND job.status IN ('wake_queued', 'wake_submitted', 'queued', 'submitted') AND job.next_at <= ?
                   AND (job.status = 'submitted' OR NOT EXISTS (
-                      SELECT 1 FROM channel_deliveries prior
+                      SELECT 1 FROM @channel_deliveries prior
                       WHERE prior.workspace_id = job.workspace_id AND prior.destination = job.destination
-                        AND prior.status IN ('wake_queued', 'wake_submitted', 'queued') AND prior.rowid < job.rowid
+                        AND prior.status IN ('wake_queued', 'wake_submitted', 'queued') AND prior.sequence < job.sequence
                         AND (prior.route_id != job.route_id
                           OR (CASE WHEN prior.tool_key IS NULL THEN COALESCE(reset.generation, 0)
-                                  ELSE COALESCE(json_extract(prior.tool_request, '$.context_generation'), 0) END)
+                                  ELSE COALESCE(CAST(CAST(prior.tool_request AS jsonb) ->> 'context_generation' AS integer), 0) END)
                           = (CASE WHEN job.tool_key IS NULL THEN COALESCE(reset.generation, 0)
-                                  ELSE COALESCE(json_extract(job.tool_request, '$.context_generation'), 0) END))
+                                  ELSE COALESCE(CAST(CAST(job.tool_request AS jsonb) ->> 'context_generation' AS integer), 0) END))
                   ))
-                ORDER BY job.next_at, job.rowid LIMIT 16""",
+                ORDER BY job.next_at, job.sequence LIMIT 16""",
             *workspaces,
             time.time(),
         )
@@ -146,25 +144,25 @@ class Deliveries:
             if isinstance(result, Exception):
                 log.error("Channel delivery %s failed internally", job["id"], exc_info=result)
 
-    async def finish(self, job: sqlite3.Row, status: str, error: str | None = None) -> None:
+    async def finish(self, job: Record, status: str, error: str | None = None) -> None:
         await self.store.query(
-            "UPDATE channel_deliveries SET status = ?, error = ? WHERE id = ? AND status = ?",
+            "UPDATE @channel_deliveries SET status = ?, error = ? WHERE id = ? AND status = ?",
             status,
             error,
             job["id"],
             job["status"],
         )
 
-    async def later(self, job: sqlite3.Row, seconds: int, error: str | None = None) -> None:
+    async def later(self, job: Record, seconds: int, error: str | None = None) -> None:
         await self.store.query(
-            "UPDATE channel_deliveries SET next_at = ?, error = ? WHERE id = ? AND status = ?",
+            "UPDATE @channel_deliveries SET next_at = ?, error = ? WHERE id = ? AND status = ?",
             time.time() + seconds,
             error,
             job["id"],
             job["status"],
         )
 
-    async def advance(self, job: sqlite3.Row, account: sqlite3.Row | None, routes: list[Route]) -> None:
+    async def advance(self, job: Record, account: Record | None, routes: list[Route]) -> None:
         if account is None:
             await self.later(job, 10)
             return
@@ -173,7 +171,7 @@ class Deliveries:
             return
         platform = account["platform"]
         rows = await self.store.query(
-            f"SELECT payload FROM {message_table(platform)} WHERE channel_id = ? AND account_id = ? AND message_id = ?",
+            f"SELECT payload FROM @{message_table(platform)} WHERE channel_id = ? AND account_id = ? AND message_id = ?",
             job["channel_id"],
             job["account_id"],
             job["message_id"],
@@ -212,7 +210,7 @@ class Deliveries:
             log.exception("Channel delivery %s could not be confirmed", job["id"])
             await self.later(job, 10, "service_unavailable")
 
-    async def submit_wake(self, job: sqlite3.Row, actor: Principal, route: Route, message: ChannelMessage) -> None:
+    async def submit_wake(self, job: Record, actor: Principal, route: Route, message: ChannelMessage) -> None:
         body = NewThread.model_validate(
             {
                 "agent_id": route.wake_agent_id,
@@ -269,7 +267,7 @@ class Deliveries:
             self.runtime, actor, job["workspace_id"], body, request_key=f"channels-wake-{job['id']}"
         )
         await self.store.query(
-            """UPDATE channel_deliveries SET status = 'wake_submitted', thread_id = ?, entry_id = ?,
+            """UPDATE @channel_deliveries SET status = 'wake_submitted', thread_id = ?, entry_id = ?,
                next_at = 0, error = NULL WHERE id = ? AND status = 'wake_queued'""",
             receipt.thread.id,
             receipt.entry.id,
@@ -278,8 +276,8 @@ class Deliveries:
 
     async def submit(
         self,
-        job: sqlite3.Row,
-        account: sqlite3.Row,
+        job: Record,
+        account: Record,
         actor: Principal,
         route: Route,
         message: ChannelMessage,
@@ -355,10 +353,10 @@ class Deliveries:
                 }
             key = "channels-" + token_hex(32)
             frozen = await self.store.query(
-                """UPDATE channel_deliveries SET tool_key = ?, tool_request = ?
+                """UPDATE @channel_deliveries SET tool_key = ?, tool_request = ?
                    WHERE id = ? AND status = 'queued' AND tool_key IS NULL
-                     AND COALESCE((SELECT generation FROM channel_route_context_resets
-                                   WHERE route_id = channel_deliveries.route_id), 0) = ?
+                     AND COALESCE((SELECT generation FROM @channel_route_context_resets
+                                   WHERE route_id = @channel_deliveries.route_id), 0) = ?
                    RETURNING id""",
                 key,
                 json.dumps({"thread_id": thread_id, "body": body, "context_generation": generation}),
@@ -384,13 +382,13 @@ class Deliveries:
                 NewThread.model_validate(_service_message_body(body)),
                 request_key=key,
             )
-        await asyncio.to_thread(self.save_receipt, job, scope, receipt.thread.id, receipt.entry.id, generation)
+        await self.save_receipt(job, scope, receipt.thread.id, receipt.entry.id, generation)
 
     async def retained_thread(
         self, workspace_id: str, scope: tuple[str, str, str, str, str], idle_seconds: int
     ) -> str | None:
         threads = await self.store.query(
-            """SELECT thread_id FROM channel_threads
+            """SELECT thread_id FROM @channel_threads
                WHERE binding_id = ? AND channel_id = ? AND account_id = ? AND kind = ? AND conversation_id = ?""",
             *scope,
         )
@@ -440,8 +438,8 @@ class Deliveries:
 
     async def inline_images(
         self,
-        job: sqlite3.Row,
-        account: sqlite3.Row,
+        job: Record,
+        account: Record,
         actor: Principal,
         model_key: str,
         message: ChannelMessage,
@@ -513,51 +511,53 @@ class Deliveries:
             log.info("QQ images not attached for delivery %s (%s)", job["id"], type(error).__name__)
             return []
 
-    def save_receipt(
+    async def save_receipt(
         self,
-        job: sqlite3.Row,
+        job: Record,
         scope: tuple[str, str, str, str, str] | None,
         thread_id: str,
         entry_id: str,
         generation: int,
     ) -> None:
-        with self.store.transaction() as db:
-            saved = db.execute(
-                """UPDATE channel_deliveries SET status = 'submitted', thread_id = ?, entry_id = ?, next_at = 0, error = NULL,
+        async with self.store.transaction() as db:
+            saved = (
+                await db.execute(
+                    """UPDATE @channel_deliveries SET status = 'submitted', thread_id = ?, entry_id = ?, next_at = 0, error = NULL,
                    tool_request = NULL
                    WHERE id = ? AND status = 'queued'""",
-                (thread_id, entry_id, job["id"]),
+                    (thread_id, entry_id, job["id"]),
+                )
             ).rowcount
             if saved and scope is not None:
-                db.execute(
-                    """INSERT INTO channel_threads
+                await db.execute(
+                    """INSERT INTO @channel_threads
                        (binding_id, channel_id, account_id, kind, conversation_id, thread_id)
                        SELECT ?, ?, ?, ?, ?, ?
-                       WHERE COALESCE((SELECT generation FROM channel_route_context_resets WHERE route_id = ?), 0) = ?
+                       WHERE COALESCE((SELECT generation FROM @channel_route_context_resets WHERE route_id = ?), 0) = ?
                        ON CONFLICT (binding_id, channel_id, account_id, kind, conversation_id) DO UPDATE SET
                            thread_id = excluded.thread_id""",
                     (*scope, thread_id, job["route_id"], generation),
                 )
 
-    def claim_failure_notice(self, delivery_id: str, status: str, text: str) -> bool:
-        with self.store.transaction() as db:
-            claimed = db.execute(
-                "UPDATE channel_deliveries SET status = 'failed', error = ? WHERE id = ? AND status = 'submitted'",
-                (f"run:{status}", delivery_id),
+    async def claim_failure_notice(self, delivery_id: str, status: str, text: str) -> bool:
+        async with self.store.transaction() as db:
+            claimed = (
+                await db.execute(
+                    "UPDATE @channel_deliveries SET status = 'failed', error = ? WHERE id = ? AND status = 'submitted'",
+                    (f"run:{status}", delivery_id),
+                )
             ).rowcount
             if claimed:
-                db.execute(
-                    """INSERT INTO channel_sends (delivery_id, call_id, text, status)
+                await db.execute(
+                    """INSERT INTO @channel_sends (delivery_id, call_id, text, status)
                        VALUES (?, 'run-failure', ?, 'sending')""",
                     (delivery_id, text),
                 )
             return bool(claimed)
 
-    async def notify_failure(
-        self, job: sqlite3.Row, account: sqlite3.Row, status: str, failure: Failure | None
-    ) -> None:
+    async def notify_failure(self, job: Record, account: Record, status: str, failure: Failure | None) -> None:
         text = failure_notice(status, failure)
-        if not await asyncio.to_thread(self.claim_failure_notice, job["id"], status, text):
+        if not await self.claim_failure_notice(job["id"], status, text):
             return
         message_id = None
         try:
@@ -566,13 +566,13 @@ class Deliveries:
         except ServiceError as error:
             outcome = "unknown" if error.code == "unavailable" else "failed"
         await self.store.query(
-            "UPDATE channel_sends SET status = ?, message_id = ? WHERE delivery_id = ? AND call_id = 'run-failure'",
+            "UPDATE @channel_sends SET status = ?, message_id = ? WHERE delivery_id = ? AND call_id = 'run-failure'",
             outcome,
             message_id,
             job["id"],
         )
 
-    async def collect(self, job: sqlite3.Row, actor: Principal, account: sqlite3.Row) -> None:
+    async def collect(self, job: Record, actor: Principal, account: Record) -> None:
         wake = job["status"] == "wake_submitted"
         run_id = job["run_id"]
         if run_id is None:
@@ -598,7 +598,7 @@ class Deliveries:
                 )
             if successor:
                 await self.store.query(
-                    "UPDATE channel_deliveries SET run_id = ?, next_at = 0 WHERE id = ? AND status = 'submitted'",
+                    "UPDATE @channel_deliveries SET run_id = ?, next_at = 0 WHERE id = ? AND status = 'submitted'",
                     successor,
                     job["id"],
                 )
@@ -634,14 +634,14 @@ class Deliveries:
                 await self.finish(job, "failed", "wake:invalid_decision")
             elif decision["wake"]:
                 await self.store.query(
-                    """UPDATE channel_deliveries SET status = 'queued', thread_id = NULL, entry_id = NULL,
+                    """UPDATE @channel_deliveries SET status = 'queued', thread_id = NULL, entry_id = NULL,
                        run_id = NULL, next_at = 0, error = NULL WHERE id = ? AND status = 'wake_submitted'""",
                     job["id"],
                 )
             else:
                 await self.finish(job, "filtered")
             return
-        sends = await self.store.query("SELECT status FROM channel_sends WHERE delivery_id = ?", job["id"])
+        sends = await self.store.query("SELECT status FROM @channel_sends WHERE delivery_id = ?", job["id"])
         statuses = {row["status"] for row in sends}
         if statuses & {"sending", "unknown"}:
             await self.finish(job, "unknown", "reply")

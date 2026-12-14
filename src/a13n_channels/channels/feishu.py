@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import re
-import sqlite3
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -15,6 +14,7 @@ import httpx
 from a13n_service.infra.errors import ServiceError
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import DecodeError, Message
+from sqlalchemy.exc import SQLAlchemyError
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
@@ -285,7 +285,7 @@ class EventFrames:
                 # The platform expects an acknowledgement within three seconds.
                 async with asyncio.timeout(2.5):
                     await ingest(message)
-            except (ChannelError, ServiceError, sqlite3.Error, TimeoutError) as error:
+            except (ChannelError, ServiceError, SQLAlchemyError, TimeoutError) as error:
                 log.warning("Feishu durable ingestion failed (%s)", type(error).__name__)
                 code = 500
         frame.headers.add(key="biz_rt", value=str(round((time.monotonic() - start) * 1000)))

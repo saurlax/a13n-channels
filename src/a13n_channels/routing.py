@@ -1,7 +1,6 @@
 """Workspace source rules and the durable queue for matched incoming messages."""
 
 import json
-import sqlite3
 from hashlib import sha256
 from itertools import combinations
 from typing import Annotated, Literal
@@ -11,63 +10,12 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from a13n_channels.channels.github import GITHUB_KINDS, RepositoryName
 from a13n_channels.channels.mqtt import matches_topic, valid_publish_topic, valid_subscription_filter
+from a13n_channels.database import QuerySession
 from a13n_channels.messages import ChannelMessage
 
 type Choice = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 type ThreadPolicy = Literal["conversation", "sender", "fixed", "message"]
 type Kind = Literal["private", "group", "guild", "guild_dm", "channel", "thread", "issue", "pull_request", "topic", "*"]
-
-SCHEMA = """
-    CREATE TABLE IF NOT EXISTS channel_routes (
-        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, name TEXT NOT NULL,
-        agent_id TEXT NOT NULL, enabled INTEGER NOT NULL, sources TEXT NOT NULL,
-        binding_id TEXT NOT NULL, principal_id TEXT
-    );
-    CREATE INDEX IF NOT EXISTS channel_routes_workspace ON channel_routes (workspace_id);
-    CREATE TABLE IF NOT EXISTS channel_route_context_resets (
-        route_id TEXT PRIMARY KEY REFERENCES channel_routes(id) ON DELETE CASCADE,
-        generation INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS channel_threads (
-        binding_id TEXT NOT NULL, channel_id TEXT NOT NULL, account_id TEXT NOT NULL,
-        kind TEXT NOT NULL, conversation_id TEXT NOT NULL, thread_id TEXT NOT NULL,
-        PRIMARY KEY (binding_id, channel_id, account_id, kind, conversation_id)
-    );
-    CREATE TABLE IF NOT EXISTS channel_deliveries (
-        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, route_id TEXT NOT NULL,
-        binding_id TEXT NOT NULL, agent_id TEXT NOT NULL, channel_id TEXT NOT NULL,
-        account_id TEXT NOT NULL, kind TEXT NOT NULL, conversation_id TEXT NOT NULL,
-        message_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
-        thread_id TEXT, entry_id TEXT, run_id TEXT, next_at REAL NOT NULL DEFAULT 0,
-        error TEXT, destination TEXT NOT NULL, mqtt_reply_topic TEXT
-    );
-    CREATE TABLE IF NOT EXISTS channel_sends (
-        delivery_id TEXT NOT NULL REFERENCES channel_deliveries(id) ON DELETE CASCADE,
-        call_id TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL, message_id TEXT,
-        PRIMARY KEY (delivery_id, call_id)
-    );
-    CREATE INDEX IF NOT EXISTS channel_delivery_due ON channel_deliveries (status, next_at);
-    CREATE INDEX IF NOT EXISTS channel_delivery_source
-        ON channel_deliveries (channel_id, account_id, kind, conversation_id, status);
-    CREATE INDEX IF NOT EXISTS channel_delivery_route ON channel_deliveries (route_id);
-    CREATE TRIGGER IF NOT EXISTS qq_channel_delivery_delete AFTER DELETE ON qq_accounts BEGIN
-        DELETE FROM channel_deliveries WHERE channel_id = OLD.id;
-        DELETE FROM channel_threads WHERE channel_id = OLD.id;
-    END;
-    CREATE TRIGGER IF NOT EXISTS weixin_channel_delivery_delete AFTER DELETE ON weixin_accounts BEGIN
-        DELETE FROM channel_deliveries WHERE channel_id = OLD.id;
-        DELETE FROM channel_threads WHERE channel_id = OLD.id;
-    END;
-    CREATE TRIGGER IF NOT EXISTS github_channel_delivery_delete AFTER DELETE ON github_accounts BEGIN
-        DELETE FROM channel_deliveries WHERE channel_id = OLD.id;
-        DELETE FROM channel_threads WHERE channel_id = OLD.id;
-    END;
-    CREATE TRIGGER IF NOT EXISTS connector_channel_delivery_delete AFTER DELETE ON connector_accounts BEGIN
-        DELETE FROM channel_deliveries WHERE channel_id = OLD.id;
-        DELETE FROM channel_threads WHERE channel_id = OLD.id;
-    END;
-"""
-
 
 MULTIPARTY_KINDS = {"group", "guild", "channel", "thread", "issue", "pull_request"}
 
@@ -158,18 +106,20 @@ class Route(RouteInput):
     context_generation: int = Field(default=0, exclude=True)
 
 
-def github_channel_ids(db: sqlite3.Connection, workspace_id: str) -> set[str]:
-    return {row[0] for row in db.execute("SELECT id FROM github_accounts WHERE workspace_id = ?", (workspace_id,))}
+async def github_channel_ids(db: QuerySession, workspace_id: str) -> set[str]:
+    return set((await db.execute("SELECT id FROM @github_accounts WHERE workspace_id = ?", (workspace_id,))).scalars())
 
 
-def read_routes(db: sqlite3.Connection, workspace_id: str) -> list[Route]:
+async def read_routes(db: QuerySession, workspace_id: str) -> list[Route]:
     routes = []
-    for row in db.execute(
-        """SELECT route.*, COALESCE(reset.generation, 0) AS context_generation
-           FROM channel_routes route LEFT JOIN channel_route_context_resets reset ON reset.route_id = route.id
+    for row in (
+        await db.execute(
+            """SELECT route.*, COALESCE(reset.generation, 0) AS context_generation
+           FROM @channel_routes route LEFT JOIN @channel_route_context_resets reset ON reset.route_id = route.id
            WHERE route.workspace_id = ? ORDER BY route.name, route.id""",
-        (workspace_id,),
-    ):
+            (workspace_id,),
+        )
+    ).mappings():
         config = json.loads(row["sources"])
         routes.append(
             Route(
@@ -233,11 +183,12 @@ def validate_route(route: RouteInput, routes: list[Route], route_id: str, github
             raise ServiceError("conflict", f'A source already belongs to the route "{other.name}".')
 
 
-def enqueue(db: sqlite3.Connection, workspace_id: str, account_id: str, message: ChannelMessage) -> None:
+async def enqueue(db: QuerySession, workspace_id: str, account_id: str, message: ChannelMessage) -> None:
     if not message.text.strip():
         return
+    await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 60413))", (workspace_id,))
     route = select_route(
-        read_routes(db, workspace_id),
+        await read_routes(db, workspace_id),
         message.channel_id,
         message.kind,
         message.conversation_id,
@@ -256,11 +207,11 @@ def enqueue(db: sqlite3.Connection, workspace_id: str, account_id: str, message:
             scope = ("thread", route.fixed_thread_id) if route.fixed_thread_id else ("route", route.binding_id)
         case "message":
             scope = ("message", key)
-    db.execute(
-        """INSERT INTO channel_deliveries
+    await db.execute(
+        """INSERT INTO @channel_deliveries
            (id, workspace_id, route_id, binding_id, agent_id, channel_id, account_id, kind, conversation_id,
             message_id, destination, status, mqtt_reply_topic)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING""",
         (
             key,
             workspace_id,

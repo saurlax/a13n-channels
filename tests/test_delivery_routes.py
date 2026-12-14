@@ -42,9 +42,9 @@ def test_frozen_delivery_payload_maps_to_service_input(field, monkeypatch):
     assert frozen == {"agent_id": "agent", "payload": payload}
 
 
-def store_for(tmp_path):
+def store_for(channel_storage):
     key = SecretStr(base64.b64encode(b"k" * 32).decode())
-    return Accounts(tmp_path / "channels.sqlite3", KeyRing(active_key_id="test", keys={"test": key}))
+    return Accounts(channel_storage, KeyRing(active_key_id="test", keys={"test": key}))
 
 
 def rule(name, agent, *sources, enabled=True):
@@ -59,12 +59,11 @@ def rule(name, agent, *sources, enabled=True):
     )
 
 
-def test_workspace_rules_use_most_specific_match_even_when_disabled(tmp_path):
+def test_workspace_rules_use_most_specific_match_even_when_disabled(channel_storage):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
         default = await store.save_route(
             "workspace",
@@ -109,8 +108,8 @@ def test_workspace_rules_use_most_specific_match_even_when_disabled(tmp_path):
                 create=True,
             )
         await store.receive(incoming("blocked"), "credentials")
-        assert await store.query("SELECT * FROM channel_deliveries") == []
-        assert len(await store.query("SELECT * FROM qq_messages")) == 1
+        assert await store.query("SELECT * FROM @channel_deliveries") == []
+        assert len(await store.query("SELECT * FROM @qq_messages")) == 1
 
     asyncio.run(exercise())
 
@@ -151,15 +150,14 @@ def incoming(message_id, conversation="user"):
     ],
 )
 def test_qq_mention_reaches_model_in_channel_source(
-    event, mentions, kind, mentioned, tmp_path, monkeypatch, published_agent
+    event, mentions, kind, mentioned, channel_storage, monkeypatch, published_agent
 ):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         await store.save_route(
             "workspace",
             "route",
@@ -209,7 +207,7 @@ def test_qq_mention_reaches_model_in_channel_source(
             "bot_mentioned": mentioned,
         }
         assert message == f"sender: {text}"
-        stored = (await store.query("SELECT payload FROM qq_messages"))[0]["payload"]
+        stored = (await store.query("SELECT payload FROM @qq_messages"))[0]["payload"]
         assert json.loads(stored)["structured"]["native_reference_id"] == "native-quote-id"
 
     asyncio.run(exercise())
@@ -228,23 +226,22 @@ def test_qq_mention_reaches_model_in_channel_source(
     ],
 )
 def test_matched_text_retries_same_submission_and_reuses_source_thread(
-    platform, image_case, tmp_path, monkeypatch, published_agent
+    platform, image_case, channel_storage, monkeypatch, published_agent
 ):
     from a13n_channels.channels.qq_content import QQInbound
 
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         if platform == "qq":
             await store.query(
-                "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+                "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
             )
-            account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+            account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         else:
             await store.query(
-                "INSERT INTO weixin_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', '')"
+                "INSERT INTO @weixin_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', '')"
             )
-            account = (await store.query("SELECT *, 'weixin' AS platform, bot_id AS app_id FROM weixin_accounts"))[0]
+            account = (await store.query("SELECT *, 'weixin' AS platform, bot_id AS app_id FROM @weixin_accounts"))[0]
 
         async def receive(message):
             if platform == "qq":
@@ -260,7 +257,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
             principal_id="owner",
             create=True,
         )
-        assert await store.query("SELECT * FROM channel_deliveries") == []
+        assert await store.query("SELECT * FROM @channel_deliveries") == []
         first = incoming("first")
         if platform == "qq":
             count = 5 if image_case == "too_many" else 4
@@ -284,7 +281,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
         await receive(first)
         await receive(incoming("second"))
         await receive(incoming("other-source", "other"))
-        assert len(await store.query("SELECT * FROM channel_deliveries")) == 3
+        assert len(await store.query("SELECT * FROM @channel_deliveries")) == 3
 
         posts = {}
         attempts = []
@@ -410,13 +407,13 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
         await deliveries.process({"channel": account})
         assert attempts == []
         assert any(
-            job["error"] == "service:forbidden" for job in await store.query("SELECT error FROM channel_deliveries")
+            job["error"] == "service:forbidden" for job in await store.query("SELECT error FROM @channel_deliveries")
         )
         owner_active = True
-        await store.query("UPDATE channel_deliveries SET next_at = 0")
+        await store.query("UPDATE @channel_deliveries SET next_at = 0")
         await deliveries.process({"channel": account})
         assert sorted(item[0] for item in attempts) == ["first", "other-source"]
-        await store.query("UPDATE channel_deliveries SET next_at = 0")
+        await store.query("UPDATE @channel_deliveries SET next_at = 0")
         for _ in range(4):
             await deliveries.process({"channel": account})
 
@@ -427,7 +424,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
         assert len(uploads) == (4 if image_case == "inline" else 0)
         assert next(item[1] for item in attempts if item[0] == "second") == "/threads/thread-user/inbox"
         assert next(item[1] for item in attempts if item[0] == "other-source") == "/threads"
-        assert {job["status"] for job in await store.query("SELECT status FROM channel_deliveries")} == {"completed"}
+        assert {job["status"] for job in await store.query("SELECT status FROM @channel_deliveries")} == {"completed"}
 
     asyncio.run(exercise())
 
@@ -443,15 +440,14 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
     ],
 )
 def test_thread_destination_controls_reuse_and_queue_order(
-    policy, fixed_id, first_batch, expected, tmp_path, monkeypatch, published_agent
+    policy, fixed_id, first_batch, expected, channel_storage, monkeypatch, published_agent
 ):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         agent_id = "ag_012345678901234567890123456789ab"
         route = RouteInput(
             name="Route",
@@ -515,14 +511,13 @@ def test_thread_destination_controls_reuse_and_queue_order(
     asyncio.run(exercise())
 
 
-def test_managed_thread_rolls_over_after_idle_and_freezes_retry(tmp_path, monkeypatch, published_agent):
+def test_managed_thread_rolls_over_after_idle_and_freezes_retry(channel_storage, monkeypatch, published_agent):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         route = rule("Route", "ag_012345678901234567890123456789ab", ("channel", "*", "*"))
         assert route.context_idle_seconds == 3600
         route = route.model_copy(update={"context_idle_seconds": 10})
@@ -565,35 +560,34 @@ def test_managed_thread_rolls_over_after_idle_and_freezes_retry(tmp_path, monkey
             ("expired", None),
         ]
         assert [call.args[2].timestamp() for call in activity.await_args_list] == [99, 109, 119]
-        assert (await store.query("SELECT thread_id FROM channel_threads"))[0]["thread_id"] == "new-first"
+        assert (await store.query("SELECT thread_id FROM @channel_threads"))[0]["thread_id"] == "new-first"
 
         route = route.model_copy(update={"context_idle_seconds": 3600})
         await store.save_route("workspace", "route", route, principal_id="owner", create=False)
         clock.now = 159
         await deliveries.process({"channel": account})
         assert submissions[-1] == submissions[-2]
-        assert (await store.query("SELECT thread_id FROM channel_threads"))[0]["thread_id"] == "new-expired"
+        assert (await store.query("SELECT thread_id FROM @channel_threads"))[0]["thread_id"] == "new-expired"
 
     asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("fixed_thread_id", [None, "pinned-thread"])
 def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_threads(
-    fixed_thread_id, tmp_path, monkeypatch, published_agent
+    fixed_thread_id, channel_storage, monkeypatch, published_agent
 ):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         route = rule("Route", "ag_012345678901234567890123456789ab", ("*", "*", "*"))
         if fixed_thread_id:
             route = route.model_copy(update={"thread_policy": "fixed", "fixed_thread_id": fixed_thread_id})
         other = await store.save_route("other", "other-route", route, principal_id="owner", create=True)
         await store.query(
-            "INSERT INTO channel_threads VALUES (?, 'other-channel', 'bot', 'private', 'other-user', 'other-thread')",
+            "INSERT INTO @channel_threads VALUES (?, 'other-channel', 'bot', 'private', 'other-user', 'other-thread')",
             other.binding_id,
         )
         saved = await store.save_route("workspace", "route", route, principal_id="owner", create=True)
@@ -605,7 +599,7 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
         )
         sibling = await store.save_route("workspace", "sibling", sibling_route, principal_id="owner", create=True)
         await store.query(
-            "INSERT INTO channel_threads VALUES (?, 'channel', 'bot', 'private', 'sibling', 'sibling-thread')",
+            "INSERT INTO @channel_threads VALUES (?, 'channel', 'bot', 'private', 'sibling', 'sibling-thread')",
             sibling.binding_id,
         )
 
@@ -644,7 +638,7 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
         frozen = submissions[-1]
         stale_routes = await store.routes("workspace")
         await store.receive(incoming("queued"), "credentials")
-        stale_job = (await store.query("SELECT * FROM channel_deliveries WHERE message_id = 'queued'"))[0]
+        stale_job = (await store.query("SELECT * FROM @channel_deliveries WHERE message_id = 'queued'"))[0]
 
         with pytest.raises(ServiceError) as missing:
             await store.reset_conversations("workspace", other.id)
@@ -657,7 +651,7 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
         assert reset_route.context_generation == 1
         assert routes[sibling.id] == sibling
         assert (await store.routes("other"))[0].fixed_thread_id == fixed_thread_id
-        assert {row["thread_id"] for row in await store.query("SELECT thread_id FROM channel_threads")} == {
+        assert {row["thread_id"] for row in await store.query("SELECT thread_id FROM @channel_threads")} == {
             "other-thread",
             "sibling-thread",
         }
@@ -671,14 +665,16 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
             ("queued", None),
             ("after", "thread-queued"),
         ]
-        active = (await store.query("SELECT status, thread_id FROM channel_deliveries WHERE message_id = 'running'"))[0]
-        assert tuple(active) == ("submitted", original_thread)
+        active = (await store.query("SELECT status, thread_id FROM @channel_deliveries WHERE message_id = 'running'"))[
+            0
+        ]
+        assert tuple(active.values()) == ("submitted", original_thread)
         assert any(call.args[0]["message_id"] == "running" for call in collect.await_args_list)
 
         clock.now = 130
         await deliveries.process({"channel": account})
         assert submissions[-1] == frozen
-        assert {row["thread_id"] for row in await store.query("SELECT thread_id FROM channel_threads")} == {
+        assert {row["thread_id"] for row in await store.query("SELECT thread_id FROM @channel_threads")} == {
             "other-thread",
             "sibling-thread",
             "thread-queued",
@@ -687,12 +683,11 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
     asyncio.run(exercise())
 
 
-def test_mention_filter_preserves_source_priority_and_rechecks_queued_messages(tmp_path):
+def test_mention_filter_preserves_source_priority_and_rechecks_queued_messages(channel_storage):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
         default = rule("Default", "agent", ("*", "*", "*"))
         await store.save_route("workspace", "default", default, principal_id="owner", create=True)
@@ -710,15 +705,15 @@ def test_mention_filter_preserves_source_priority_and_rechecks_queued_messages(t
         await store.save_route("workspace", "group", mentions, principal_id="owner", create=False)
         await store.receive(plain.model_copy(update={"id": "ordinary"}), "credentials")
         await store.receive(plain.model_copy(update={"id": "mention", "bot_mentioned": True}), "credentials")
-        jobs = await store.query("SELECT * FROM channel_deliveries ORDER BY rowid")
+        jobs = await store.query("SELECT * FROM @channel_deliveries ORDER BY sequence")
         assert [(job["message_id"], job["route_id"]) for job in jobs] == [
             ("before-change", "group"),
             ("mention", "group"),
         ]
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         routes = await store.routes("workspace")
         await Deliveries(store, None, AsyncMock()).advance(jobs[0], account, routes)
-        assert (await store.query("SELECT status FROM channel_deliveries WHERE message_id = 'before-change'"))[0][
+        assert (await store.query("SELECT status FROM @channel_deliveries WHERE message_id = 'before-change'"))[0][
             "status"
         ] == "stopped"
 
@@ -734,14 +729,13 @@ def test_mention_filter_preserves_source_priority_and_rechecks_queued_messages(t
         ('{"wake": true}', "queued"),
     ],
 )
-def test_wake_filter_runs_before_the_main_agent(output, expected, tmp_path, monkeypatch, published_agent):
+def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storage, monkeypatch, published_agent):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         route = RouteInput(
             name="Wake route",
             agent_id="ag_012345678901234567890123456789ab",
@@ -754,14 +748,16 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, tmp_path, monk
         await store.receive(group, "credentials")
         await store.receive(group.model_copy(update={"id": "mention", "bot_mentioned": True}), "credentials")
         await store.receive(incoming("private"), "credentials")
-        assert [job["message_id"] for job in await store.query("SELECT * FROM channel_deliveries ORDER BY rowid")] == [
+        assert [
+            job["message_id"] for job in await store.query("SELECT * FROM @channel_deliveries ORDER BY sequence")
+        ] == [
             "mention",
             "private",
         ]
 
         # The private message uses another destination. This test advances the mentioned message through each phase.
         async def jobs():
-            return await store.query("SELECT * FROM channel_deliveries WHERE message_id = 'mention'")
+            return await store.query("SELECT * FROM @channel_deliveries WHERE message_id = 'mention'")
 
         async def actor(*_args):
             return object()
@@ -805,7 +801,7 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, tmp_path, monk
     asyncio.run(exercise())
 
 
-def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(tmp_path, monkeypatch):
+def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_storage, monkeypatch):
     import httpx
     from a13n_harness.configuration import RunConfiguration
     from pydantic_ai import ModelRetry
@@ -814,12 +810,11 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(tmp_path, m
     from a13n_channels.channels.qq_content import QQInbound, QQMedia
 
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         await store.save_route(
             "workspace",
             "route",
@@ -838,9 +833,9 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(tmp_path, m
         )
         assert await store.receive(source_message, "credentials")
         assert not await store.receive(source_message, "credentials")
-        assert "rkey=private" not in (await store.query("SELECT payload FROM qq_messages"))[0]["payload"]
+        assert "rkey=private" not in (await store.query("SELECT payload FROM @qq_messages"))[0]["payload"]
         await store.receive(incoming("other-chat", "other"), "credentials")
-        await store.query("UPDATE channel_deliveries SET tool_key = 'channels-trusted' WHERE message_id = 'source'")
+        await store.query("UPDATE @channel_deliveries SET tool_key = 'channels-trusted' WHERE message_id = 'source'")
         authority = {
             "principal_id": "owner",
             "organization_id": "org",
@@ -944,9 +939,9 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(tmp_path, m
         assert await plugin.channel_send_message(ctx, rich=photo, reference_message_id="source") == receipt
         assert sent[-1] == ("source", None, {"rich": photo, "data": png, "reference_id": "native-source"})
         assert reads == ["/agent/photo.png"]
-        assert not await store.query("SELECT text FROM channel_sends WHERE text LIKE '%photo.png%'")
+        assert not await store.query("SELECT text FROM @channel_sends WHERE text LIKE '%photo.png%'")
         ctx.tool_call_id = "call"
-        await store.query("UPDATE channel_deliveries SET tool_key = 'channels-second' WHERE message_id = 'other-chat'")
+        await store.query("UPDATE @channel_deliveries SET tool_key = 'channels-second' WHERE message_id = 'other-chat'")
         keys["steered-entry"] = "channels-second"
         assert await plugin.channel_send_message(ctx, "reply") == receipt
         assert len(sent) == 2
@@ -964,7 +959,9 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(tmp_path, m
     asyncio.run(exercise())
 
 
-def test_workspace_channel_tools_share_the_account_allowlist_for_reads_and_scheduled_sends(tmp_path, monkeypatch):
+def test_workspace_channel_tools_share_the_account_allowlist_for_reads_and_scheduled_sends(
+    channel_storage, monkeypatch
+):
     import json
 
     import httpx
@@ -974,21 +971,20 @@ def test_workspace_channel_tools_share_the_account_allowlist_for_reads_and_sched
     from a13n_channels.channels.qq import QQCreate
 
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         for channel, workspace in (("channel", "workspace"), ("another", "workspace"), ("foreign", "other")):
             credentials = QQCreate(name=channel, app_id=channel, app_secret="test-secret")
             await store.query(
-                "INSERT INTO qq_accounts VALUES (?, 'org', ?, ?, ?, ?, 1)",
+                "INSERT INTO @qq_accounts VALUES (?, 'org', ?, ?, ?, ?, 1)",
                 channel,
                 workspace,
                 channel,
                 channel,
                 store.encrypt("org", channel, credentials),
             )
-        generation = (await store.query("SELECT app_secret FROM qq_accounts WHERE id = 'channel'"))[0]["app_secret"]
+        generation = (await store.query("SELECT app_secret FROM @qq_accounts WHERE id = 'channel'"))[0]["app_secret"]
         await store.query(
-            "INSERT INTO github_accounts VALUES ('gh', 'org', 'workspace', 'GitHub', 'github_app', 'app', 'secret', '')"
+            "INSERT INTO @github_accounts VALUES ('gh', 'org', 'workspace', 'GitHub', 'github_app', 'app', 'secret', '')"
         )
         for message_id, conversation in (("first", "one"), ("other-chat", "two"), ("latest", "one")):
             await store.receive(incoming(message_id, conversation), generation)
@@ -1100,15 +1096,16 @@ def test_workspace_channel_tools_share_the_account_allowlist_for_reads_and_sched
     asyncio.run(exercise())
 
 
-def test_repository_sources_and_account_allowlists_round_trip(tmp_path):
+def test_repository_sources_and_account_allowlists_round_trip(channel_storage):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
-        with store.transaction() as db:
-            db.execute(
-                "INSERT INTO github_accounts VALUES ('gh', 'org', 'workspace', 'GitHub', 'github_app', 'bot', '{}', '')"
+        store = store_for(channel_storage)
+        async with store.transaction() as db:
+            await db.execute(
+                "INSERT INTO @github_accounts VALUES ('gh', 'org', 'workspace', 'GitHub', 'github_app', 'bot', '{}', '')"
             )
-            db.execute("INSERT INTO qq_accounts VALUES ('qq', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)")
+            await db.execute(
+                "INSERT INTO @qq_accounts VALUES ('qq', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            )
         body = RouteInput(
             name="Repository and group",
             agent_id="agent",
@@ -1121,7 +1118,7 @@ def test_repository_sources_and_account_allowlists_round_trip(tmp_path):
         saved = await store.save_route("workspace", "repo", body, principal_id="owner", create=True)
         routes = await store.routes("workspace")
         assert routes == [saved]
-        github_account = (await store.query("SELECT * FROM github_accounts"))[0]
+        github_account = (await store.query("SELECT * FROM @github_accounts"))[0]
         assert await store.github_repositories(github_account) == {"owner/repo"}
         assert select_route(routes, "gh", "issue", "owner/repo#7", sender_id="alice") == saved
         assert select_route(routes, "gh", "pull_request", "OWNER/REPO#8", sender_id="ALICE") == saved
@@ -1142,17 +1139,16 @@ def test_repository_sources_and_account_allowlists_round_trip(tmp_path):
     asyncio.run(exercise())
 
 
-def test_obsolete_github_route_cannot_deliver_or_be_enabled(tmp_path):
+def test_obsolete_github_route_cannot_deliver_or_be_enabled(channel_storage):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         config = {
             "sources": [{"channel_id": "*", "kind": "issue", "conversation_id": "*"}],
             "github_filter": {"repositories": ["owner/repo"], "users": ["Alice"]},
         }
-        with store.transaction() as db:
-            db.execute(
-                "INSERT INTO channel_routes VALUES ('legacy', 'workspace', 'Legacy', 'agent', 1, ?, 'binding', 'owner')",
+        async with store.transaction() as db:
+            await db.execute(
+                "INSERT INTO @channel_routes VALUES ('legacy', 'workspace', 'Legacy', 'agent', 1, ?, 'binding', 'owner')",
                 (json.dumps(config),),
             )
         routes = await store.routes("workspace")
@@ -1173,21 +1169,22 @@ def test_obsolete_github_route_cannot_deliver_or_be_enabled(tmp_path):
         ("cancelled", True, "invalid_argument", "failed"),
     ],
 )
-def test_terminal_run_notifies_only_its_trigger_once(tmp_path, monkeypatch, status, resumed, send_error, outcome):
+def test_terminal_run_notifies_only_its_trigger_once(
+    channel_storage, monkeypatch, status, resumed, send_error, outcome
+):
     async def exercise():
-        store = store_for(tmp_path)
-        await store.initialize()
+        store = store_for(channel_storage)
         await store.query(
-            "INSERT INTO qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
-        account = (await store.query("SELECT *, 'qq' AS platform FROM qq_accounts"))[0]
+        account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
         await store.save_route(
             "workspace", "route", rule("Default", "agent", ("*", "*", "*")), principal_id="owner", create=True
         )
         for name in ("trigger", "steering", "wake"):
             await store.receive(incoming(name, conversation=name), "credentials")
         await store.query(
-            """UPDATE channel_deliveries SET entry_id = message_id, run_id = ?,
+            """UPDATE @channel_deliveries SET entry_id = message_id, run_id = ?,
                status = CASE WHEN message_id = 'wake' THEN 'wake_submitted' ELSE 'submitted' END""",
             "successor" if resumed else "original",
         )
@@ -1218,18 +1215,19 @@ def test_terminal_run_notifies_only_its_trigger_once(tmp_path, monkeypatch, stat
         worker = Deliveries(store, runtime, send)
         accounts = {"channel": account}
         await asyncio.gather(worker.process(accounts), worker.process(accounts))
-        await Deliveries(store_for(tmp_path), runtime, send).process(accounts)
+        await Deliveries(store_for(channel_storage), runtime, send).process(accounts)
         text = (
             "Agent request was cancelled."
             if status == "cancelled"
             else "Agent request failed: service rate limit or quota exhausted (HTTP 429). Please try again later."
         )
         send.assert_awaited_once_with(account, "trigger", text)
-        assert [tuple(row) for row in await store.query("SELECT status, text, message_id FROM channel_sends")] == [
-            (outcome, text, None if send_error else "receipt")
-        ]
         assert [
-            tuple(row) for row in await store.query("SELECT status, error FROM channel_deliveries ORDER BY message_id")
+            tuple(row.values()) for row in await store.query("SELECT status, text, message_id FROM @channel_sends")
+        ] == [(outcome, text, None if send_error else "receipt")]
+        assert [
+            tuple(row.values())
+            for row in await store.query("SELECT status, error FROM @channel_deliveries ORDER BY message_id")
         ] == [("failed", f"run:{status}"), ("failed", f"run:{status}"), ("failed", f"wake:{status}")]
 
     asyncio.run(exercise())

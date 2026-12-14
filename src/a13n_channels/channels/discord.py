@@ -4,12 +4,12 @@ import asyncio
 import json
 import random
 import re
-import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
@@ -189,7 +189,7 @@ class DiscordConnection:
                 if not error.retryable:
                     status("login_required")
                     return
-            except (WebSocketException, OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            except (WebSocketException, OSError, ValueError, KeyError, TypeError, SQLAlchemyError):
                 # Platform exceptions can contain raw frames or connection data.
                 pass
             status("reconnecting")

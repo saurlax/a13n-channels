@@ -2,16 +2,17 @@
 
 ## Configure Service
 
-Run one Service process in the `all` role for this App's current storage and listener model. Set its state path in the Service settings file and use a persistent volume. Configure the host Service encryption key to protect bot credentials and Weixin reply contexts.
+Channels stores accounts, message history, delivery routes and pending deliveries in Service PostgreSQL. Configure the Service encryption key for bot credentials and private reply data. Service applies the Channels schema migrations when automatic migration is enabled.
 
-```toml
-[channels]
-state_path = "/var/lib/a13n-channels/channels.sqlite3"
-```
+Run Channels in one Service process using the `all` role. Each Service process with Channels installed starts its own listeners for organizations that enable the App.
 
-`A13N_CHANNELS__STATE_PATH` can also set the path. The App stores workspace-owned accounts and received messages in SQLite. Keep the database directory and host encryption key across restarts. The lock beside the database ensures one Service process owns its listeners.
+### Upgrade from SQLite
 
-Restart Service after changing its settings. The source checkout's `make dev` launcher writes a fresh `var/dev/service.toml`, so keep the App settings in the configuration you pass to Service.
+1. Stop the old Channels Service process and retain the SQLite file and the existing Service encryption key.
+2. Remove the old `[channels]` configuration and any `A13N_CHANNELS__STATE_PATH` environment variable. Leave Service stopped until the import is complete.
+3. Install the new Channels package and apply the host and App migrations with `a13n-service --config /path/to/service.toml migrate`.
+4. In that Service environment, import the old state with `python -m a13n_channels.import_sqlite --config /path/to/service.toml /var/lib/a13n-channels/channels.sqlite3`. The command imports into empty Channels tables and commits all tables together. Keep the SQLite file as a backup.
+5. Start Service with the original encryption key available to open the imported ciphertext.
 
 ## Connect a channel
 

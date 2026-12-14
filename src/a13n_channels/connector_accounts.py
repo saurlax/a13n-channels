@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import TYPE_CHECKING
 
 import httpx
@@ -11,8 +10,10 @@ from a13n_service.infra.errors import ServiceError, not_found
 from a13n_service.infra.ids import new_object_id
 from a13n_service.tenancy.authorize import WorkspaceScope
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from sqlalchemy.exc import IntegrityError
 
 from a13n_channels.channels.adapter import Adapter, ChannelError, CredentialField
+from a13n_channels.database import Record
 
 if TYPE_CHECKING:
     from a13n_channels.app import ChannelsRuntime
@@ -34,12 +35,12 @@ class ConnectorDescription(BaseModel):
 
 async def save_account(
     runtime: ChannelsRuntime, scope: WorkspaceScope, adapter: Adapter, body: ConnectorInput, channel_id: str | None
-) -> sqlite3.Row:
+) -> Record:
     previous = None
     config: dict[str, str] = {}
     if channel_id is not None:
         rows = await runtime.store.query(
-            "SELECT * FROM connector_accounts WHERE id = ? AND workspace_id = ? AND platform = ?",
+            "SELECT * FROM @connector_accounts WHERE id = ? AND workspace_id = ? AND platform = ?",
             channel_id,
             scope.workspace_id,
             adapter.key,
@@ -85,7 +86,7 @@ async def save_account(
     try:
         if previous:
             rows = await runtime.store.query(
-                """UPDATE connector_accounts SET credentials = ?
+                """UPDATE @connector_accounts SET credentials = ?
                    WHERE id = ? AND workspace_id = ? AND credentials = ?
                    RETURNING id, name, app_id AS account_id, platform""",
                 encrypted,
@@ -97,7 +98,7 @@ async def save_account(
                 raise ServiceError("conflict", "The account changed. Reopen the editor and retry.")
         else:
             rows = await runtime.store.query(
-                """INSERT INTO connector_accounts(id, organization_id, workspace_id, name, platform, app_id, credentials)
+                """INSERT INTO @connector_accounts(id, organization_id, workspace_id, name, platform, app_id, credentials)
                    VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id, name, app_id AS account_id, platform""",
                 channel_id,
                 scope.organization_id,
@@ -107,7 +108,7 @@ async def save_account(
                 identity,
                 encrypted,
             )
-    except sqlite3.IntegrityError:
+    except IntegrityError:
         raise ServiceError("conflict", "This upstream identity already has a channel in this deployment.") from None
     runtime.changed.set()
     return rows[0]

@@ -1,7 +1,6 @@
 import asyncio
 import base64
-import sqlite3
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +8,6 @@ from a13n_harness.plugin_factories import build_harness_plugin_factory_catalog
 from a13n_service.infra.crypto import KeyRing
 from a13n_service.infra.errors import ServiceError
 from a13n_service.infra.tasks import Tasks
-from a13n_service.settings import load_settings
 from a13n_service.tenancy.authorize import WorkspaceScope
 from pydantic import SecretStr
 
@@ -19,7 +17,7 @@ from a13n_channels.channels.qq_content import QQMedia, QQReply
 from a13n_channels.messages import ChannelMessage
 
 
-def test_qq_accounts_and_messages_are_owned_by_the_workspace(tmp_path, monkeypatch):
+def test_qq_accounts_and_messages_are_owned_by_the_workspace(monkeypatch, channel_storage):
     allowed = True
     stopped = asyncio.Event()
     stored = asyncio.Event()
@@ -79,18 +77,14 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(tmp_path, monkeypat
     monkeypatch.setattr(app, "short_session", short_session)
     monkeypatch.setattr(app, "workspace_scope", authorize)
     definition = app.definition()
-    state = tmp_path / "qq.sqlite3"
-    config = tmp_path / "service.toml"
-    config.write_text(f'[channels]\nstate_path = "{state}"\n')
-    settings = load_settings(config, extensions=definition.settings)
     keys = KeyRing(active_key_id="test", keys={"test": SecretStr(base64.b64encode(b"k" * 32).decode())})
     runtime = SimpleNamespace(
-        storage=object(),
-        settings=settings,
+        storage=channel_storage,
         keys=keys,
         tasks=Tasks(),
         plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),
     )
+    store = app.Accounts(channel_storage, keys)
     routes = {route.name: route for route in definition.routers[0].routes}
     endpoints = {name: route.endpoint for name, route in routes.items()}
 
@@ -114,7 +108,7 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(tmp_path, monkeypat
             allowed = True
             account = await create(body, runtime, "writer", "ws_qq")
             assert "app_secret" not in account.model_dump()
-            assert b"qq-secret" not in state.read_bytes()
+            assert "qq-secret" not in (await store.query("SELECT app_secret FROM @qq_accounts"))[0]["app_secret"]
             with pytest.raises(ServiceError, match="already registered"):
                 await create(body, runtime, "writer", "ws_qq")
             await asyncio.wait_for(stored.wait(), timeout=2)
@@ -163,10 +157,9 @@ def test_qq_accounts_and_messages_are_owned_by_the_workspace(tmp_path, monkeypat
             assert await messages(account.id, "ws_qq") == []
             with pytest.raises(ServiceError, match="qq_message"):
                 await reply(account.id, QQReply(text="world"), runtime, "writer", "ws_qq", "msg-1")
-            with closing(sqlite3.connect(state)) as db:
-                assert db.execute("SELECT message_id FROM qq_messages").fetchall() == [("msg-1",)]
-                await delete(account.id, runtime, "writer", "ws_qq")
-                assert db.execute("SELECT message_id FROM qq_messages").fetchall() == []
+            assert [row["message_id"] for row in await store.query("SELECT message_id FROM @qq_messages")] == ["msg-1"]
+            await delete(account.id, runtime, "writer", "ws_qq")
+            assert await store.query("SELECT message_id FROM @qq_messages") == []
             assert (await list_accounts("ws_qq")).accounts == []
 
     asyncio.run(exercise())
