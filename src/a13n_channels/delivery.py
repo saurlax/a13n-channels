@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 INLINE_IMAGE_COUNT = 4
 INLINE_IMAGE_BYTES = 10 << 20
 INLINE_IMAGE_TIMEOUT = 10
+DELIVERY_SWEEP_TIMEOUT = 45
 
 
 def failure_notice(status: str, failure: Failure | None) -> str:
@@ -90,23 +91,52 @@ class Deliveries:
             actor, grants=tuple(replace(grant, verbs=grant.verbs & {"read", "run"}) for grant in actor.grants)
         )
 
-    async def run(self, enabled_accounts: Callable[[], Awaitable[dict[str, Record]]]) -> None:
-        # Shutdown can leave an external send unconfirmed.
-        await self.store.query("UPDATE @channel_sends SET status = 'unknown' WHERE status = 'sending'")
-        await self.store.query("UPDATE @channel_deliveries SET status = 'unknown' WHERE status = 'sending'")
-        while True:
-            try:
-                due = await self.store.query(
-                    """SELECT 1 FROM @channel_deliveries
-                       WHERE status IN ('wake_queued', 'wake_submitted', 'queued', 'submitted') AND next_at <= ?
-                       LIMIT 1""",
-                    time.time(),
-                )
-                if due:
-                    await self.process(await enabled_accounts())
-            except (SQLAlchemyError, ServiceError):
-                log.exception("Channel delivery poll failed")
-            await asyncio.sleep(1)
+    async def recover_interrupted_sends(self) -> None:
+        """A stopped listener process may have left platform sends unconfirmed."""
+        async with self.store.transaction() as db:
+            await db.execute("UPDATE @channel_sends SET status = 'unknown' WHERE status = 'sending'")
+            await db.execute("UPDATE @channel_deliveries SET status = 'unknown' WHERE status = 'sending'")
+
+    async def sweep(self, organization_id: str) -> None:
+        token = token_hex(16)
+        # The lease outlives the host's callback deadline and recovers an abandoned pass.
+        claimed = await self.store.query(
+            """INSERT INTO @delivery_sweeps AS current (organization_id, token, expires_at)
+               SELECT ?, ?, statement_timestamp() + make_interval(secs => ?)
+               WHERE EXISTS (
+                   SELECT 1 FROM @channel_deliveries AS job
+                   JOIN workspaces AS workspace ON workspace.id = job.workspace_id
+                   WHERE workspace.organization_id = ? AND workspace.archived_at IS NULL
+                     AND job.status IN ('wake_queued', 'wake_submitted', 'queued', 'submitted')
+                     AND job.next_at <= ?
+               )
+               ON CONFLICT (organization_id) DO UPDATE
+               SET token = excluded.token, expires_at = excluded.expires_at
+               WHERE current.expires_at <= statement_timestamp()
+               RETURNING organization_id""",
+            organization_id,
+            token,
+            2 * DELIVERY_SWEEP_TIMEOUT,
+            organization_id,
+            time.time(),
+        )
+        if not claimed:
+            return
+        try:
+            accounts = await self.store.query(
+                """SELECT channel_accounts.* FROM @channel_accounts
+                   JOIN workspaces AS workspace ON workspace.id = channel_accounts.workspace_id
+                   WHERE channel_accounts.organization_id = ? AND workspace.organization_id = channel_accounts.organization_id
+                     AND workspace.archived_at IS NULL AND channel_accounts.generation IS NOT NULL""",
+                organization_id,
+            )
+            await self.process({row["id"]: row for row in accounts})
+        finally:
+            await self.store.query(
+                "DELETE FROM @delivery_sweeps WHERE organization_id = ? AND token = ?",
+                organization_id,
+                token,
+            )
 
     async def process(self, accounts: dict[str, Record]) -> None:
         if not accounts:
@@ -140,9 +170,13 @@ class Deliveries:
             *(self.advance(job, accounts.get(job["channel_id"]), rules[job["workspace_id"]]) for job in jobs),
             return_exceptions=True,
         )
+        failures = []
         for job, result in zip(jobs, results, strict=True):
             if isinstance(result, Exception):
-                log.error("Channel delivery %s failed internally", job["id"], exc_info=result)
+                result.add_note(f"Channel delivery {job['id']}")
+                failures.append(result)
+        if failures:
+            raise ExceptionGroup("Channel delivery batch failed", failures)
 
     async def finish(self, job: Record, status: str, error: str | None = None) -> None:
         await self.store.query(

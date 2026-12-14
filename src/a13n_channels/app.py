@@ -8,7 +8,7 @@ from typing import Annotated
 
 import httpx
 import jwt
-from a13n_service.app_definitions import AppDefinition
+from a13n_service.app_definitions import AppDefinition, OrganizationSweep
 from a13n_service.app_plugins import Frontend
 from a13n_service.infra.db import short_session
 from a13n_service.infra.errors import ServiceError, not_found
@@ -58,7 +58,7 @@ from a13n_channels.channels.weixin import (
 )
 from a13n_channels.connector_accounts import ConnectorDescription, ConnectorInput, save_account
 from a13n_channels.database import APP_ID, Record, database
-from a13n_channels.delivery import Deliveries
+from a13n_channels.delivery import DELIVERY_SWEEP_TIMEOUT, Deliveries
 from a13n_channels.messages import ChannelMessage, TextReply, message_table
 from a13n_channels.routing import RouteInput
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY, ChannelToolFactory
@@ -417,31 +417,29 @@ def definition() -> AppDefinition:
         store = Accounts(runtime.storage, runtime.keys)
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as http:
             active = ChannelsRuntime(runtime, store, http)
+            await active.deliveries.recover_interrupted_sends()
             factories = [runtime.plugins.require(key) for key in (FACTORY_KEY, DELIVERY_FACTORY_KEY)]
             for factory in factories:
                 assert isinstance(factory, ChannelToolFactory)
                 factory.channels = active
             channels = active
             supervisor = runtime.tasks.start(active.serve(), name="channels-listeners", service=True)
-            delivery = runtime.tasks.start(
-                active.deliveries.run(active._enabled_accounts),
-                name="channels-delivery",
-                service=True,
-            )
-            tasks = (supervisor, delivery)
             try:
                 yield
             finally:
                 for factory in factories:
                     factory.channels = None
                 channels = None
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                supervisor.cancel()
+                await asyncio.gather(supervisor, return_exceptions=True)
                 await active.qq_scans.close()
 
     async def startup(runtime: Runtime, stack: AsyncExitStack) -> None:
         await stack.enter_async_context(open_channels(runtime))
+
+    async def sweep_deliveries(_runtime: Runtime, organization_id: str) -> None:
+        if channels is not None:
+            await channels.deliveries.sweep(organization_id)
 
     def require_channels() -> ChannelsRuntime:
         if channels is None:
@@ -1289,6 +1287,7 @@ def definition() -> AppDefinition:
         factory_keys=frozenset({FACTORY_KEY, DELIVERY_FACTORY_KEY}),
         routers=(router,),
         startup=startup,
+        sweeps=(OrganizationSweep("deliveries", every=1, timeout=DELIVERY_SWEEP_TIMEOUT, run=sweep_deliveries),),
         database=database,
         frontend=Frontend("a13n_channels", "static", entry="index.js", styles=("index.css",)),
     )

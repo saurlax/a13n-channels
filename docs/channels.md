@@ -4,7 +4,7 @@
 
 Channels stores accounts, message history, delivery routes and pending deliveries in Service PostgreSQL. Configure the Service encryption key for bot credentials and private reply data. Service applies the Channels schema migrations when automatic migration is enabled.
 
-Run Channels in one Service process using the `all` role. Each Service process with Channels installed starts its own listeners for organizations that enable the App.
+Run Channels in one Service process using the `all` role. Each Service process with Channels installed starts its own listeners for organizations that enable the App. The Service control scheduler advances due deliveries in bounded passes for each enabled organization.
 
 ### Upgrade from SQLite
 
