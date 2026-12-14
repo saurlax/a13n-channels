@@ -48,7 +48,7 @@ jobs:
           cache-dependency-path: frontend/pnpm-lock.yaml
       - name: Build and verify distributions
         env:
-          CHANNELS_TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.postgres.ports[5432] }}/postgres
+          A13N_DATABASE__URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.postgres.ports[5432] }}/postgres
         run: |
           make setup
           make verify

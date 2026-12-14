@@ -15,7 +15,7 @@ See the [README](../README.md#build-and-install) for prerequisites and installat
 | `make test`                                               | Test the installed plugin                                               |
 | `make install HOST_PYTHON=/path/to/host/.venv/bin/python` | Build and install into a compatible Service environment                 |
 
-Persistence tests use a disposable PostgreSQL database and the packaged App migrations. Set `CHANNELS_TEST_POSTGRES_URL` to a local PostgreSQL URL with permission to create databases. The default is `postgresql+psycopg:///postgres`.
+Persistence tests use a disposable PostgreSQL database and the packaged App migrations. Set `A13N_DATABASE__URL` to a local PostgreSQL URL with permission to create databases. The default is `postgresql+psycopg:///postgres`.
 
 ## Develop the Console frontend
 
