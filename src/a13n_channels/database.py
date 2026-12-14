@@ -138,6 +138,18 @@ sends = table(
     Column("call_id", Text, primary_key=True),
     *required("text", "status"),
     Column("message_id", Text),
+    Column("generation", Text),
+    Column("run_id", Text),
+    Column("run_attempt_id", Text),
+    Column("claim_token", Text),
+    Column("error", Text),
+    Column("expires_at", DateTime(timezone=True)),
+)
+listener_leases = table(
+    "listener_leases",
+    Column("channel_id", Text, primary_key=True),
+    *required("token", "status"),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
 )
 delivery_sweeps = table(
     "delivery_sweeps",
@@ -158,6 +170,7 @@ Index(
 Index(database.name("delivery_route"), deliveries.c.route_id)
 Index(database.name("delivery_tool_key"), deliveries.c.tool_key, unique=True)
 Index(database.name("delivery_destination"), deliveries.c.destination, deliveries.c.status)
+Index(database.name("send_expiry"), sends.c.status, sends.c.expires_at)
 
 ACCOUNTS_VIEW = """
     SELECT id, organization_id, workspace_id, name, app_id, 'qq' AS platform,

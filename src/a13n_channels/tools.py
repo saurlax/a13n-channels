@@ -34,6 +34,7 @@ from a13n_channels.channels.qq_content import (
     validate_rich,
 )
 from a13n_channels.messages import ChannelMessage, ReplyText, message_table
+from a13n_channels.replies import needs_listener
 from a13n_channels.routing import select_route
 
 if TYPE_CHECKING:
@@ -594,9 +595,15 @@ class ChannelTools(AbstractHarnessPlugin):
             ).hexdigest()
         )
         call_id = sha256(ctx.tool_call_id.encode()).hexdigest()
+        if needs_listener(account):
+            refs = ctx.deps.instance.host_refs
+            try:
+                return await active.replies.request(job, call_id, text, account, refs["run_id"], refs["attempt_id"])
+            except ServiceError as error:
+                raise ModelRetry(error.message) from None
         claimed = await active.store.query(
-            """INSERT INTO @channel_sends (delivery_id, call_id, text, status)
-               SELECT id, ?, ?, 'sending' FROM @channel_deliveries
+            """INSERT INTO @channel_sends (delivery_id, call_id, text, status, expires_at)
+               SELECT id, ?, ?, 'sending', clock_timestamp() + interval '5 minutes' FROM @channel_deliveries
                WHERE id = ? AND status IN ('queued', 'submitted') ON CONFLICT DO NOTHING RETURNING status""",
             call_id,
             recorded,

@@ -14,6 +14,7 @@ from a13n_channels.channels.qq import QQCreate, QQSecret
 from a13n_channels.channels.qq_content import QQInbound
 from a13n_channels.channels.weixin import WeixinCredentials
 from a13n_channels.database import QuerySession, Record, channel_transaction
+from a13n_channels.listeners import LEASE_SECONDS, Lease
 from a13n_channels.messages import ChannelMessage
 from a13n_channels.routing import Route, RouteInput, enqueue, github_channel_ids, read_routes, validate_route
 
@@ -30,6 +31,46 @@ class Accounts:
         async with self.transaction() as db:
             result = await db.execute(sql, args)
             return list(result.mappings()) if result.returns_rows else []  # type: ignore[attr-defined]
+
+    async def acquire_listener(self, lease: Lease) -> bool:
+        return bool(
+            await self.query(
+                """INSERT INTO @listener_leases AS held (channel_id, token, expires_at, status)
+               VALUES (?, ?, clock_timestamp() + make_interval(secs => ?), 'connecting')
+               ON CONFLICT (channel_id) DO UPDATE SET token = excluded.token,
+                   expires_at = excluded.expires_at, status = excluded.status
+               WHERE held.expires_at <= clock_timestamp() RETURNING token""",
+                lease.channel_id,
+                lease.token,
+                LEASE_SECONDS,
+            )
+        )
+
+    async def renew_listener(self, lease: Lease, status: str) -> bool:
+        return bool(
+            await self.query(
+                """UPDATE @listener_leases SET expires_at = clock_timestamp() + make_interval(secs => ?), status = ?
+               WHERE channel_id = ? AND token = ? AND expires_at > clock_timestamp() RETURNING token""",
+                LEASE_SECONDS,
+                status,
+                lease.channel_id,
+                lease.token,
+            )
+        )
+
+    async def release_listener(self, lease: Lease) -> None:
+        await self.query(
+            "DELETE FROM @listener_leases WHERE channel_id = ? AND token = ?", lease.channel_id, lease.token
+        )
+
+    async def listener_states(self, workspace_id: str) -> dict[str, str]:
+        rows = await self.query(
+            """SELECT listener.channel_id, listener.status FROM @listener_leases listener
+               JOIN @channel_accounts ON channel_accounts.id = listener.channel_id
+               WHERE workspace_id = ? AND listener.expires_at > clock_timestamp()""",
+            workspace_id,
+        )
+        return {row["channel_id"]: row["status"] for row in rows}
 
     async def rename(self, workspace_id: str, channel_id: str, name: str) -> bool:
         async with self.transaction() as db:
@@ -271,8 +312,10 @@ class Accounts:
             name=account["name"], app_id=account["app_id"], app_secret=secret.decode(), qq_intents=account["intents"]
         )
 
-    async def receive(self, incoming: ChannelMessage, generation: str) -> bool:
+    async def receive(self, incoming: ChannelMessage, generation: str, *, lease: Lease | None = None) -> bool:
         async with self.transaction() as db:
+            if lease is not None and (lease.channel_id != incoming.channel_id or not await lease.owns(db)):
+                return False
             account = (
                 (
                     await db.execute(
@@ -332,9 +375,13 @@ class Accounts:
         )
         return WeixinCredentials.model_validate_json(value)
 
-    async def receive_weixin(self, account: Record, cursor: str, messages: list[tuple[ChannelMessage, str]]) -> None:
+    async def receive_weixin(
+        self, account: Record, cursor: str, messages: list[tuple[ChannelMessage, str]], *, lease: Lease | None = None
+    ) -> None:
         channel_id = account["id"]
         async with self.transaction() as db:
+            if lease is not None and (lease.channel_id != account["id"] or not await lease.owns(db)):
+                raise ChannelError("The channel listener no longer owns the account.", retryable=True)
             changed = (
                 await db.execute(
                     "UPDATE @weixin_accounts SET cursor = ? WHERE id = ? AND credentials = ?",
@@ -384,8 +431,12 @@ class Accounts:
             if source.channel_id == account["id"] and source.repository
         }
 
-    async def receive_github(self, account: Record, message: ChannelMessage | None, cursor: str | None) -> None:
+    async def receive_github(
+        self, account: Record, message: ChannelMessage | None, cursor: str | None, *, lease: Lease | None = None
+    ) -> None:
         async with self.transaction() as db:
+            if lease is not None and (lease.channel_id != account["id"] or not await lease.owns(db)):
+                raise ChannelError("The channel listener no longer owns the account.", retryable=True)
             if message is None:
                 await db.execute(
                     "UPDATE @github_accounts SET cursor = ? WHERE id = ? AND credentials = ?",
@@ -414,10 +465,18 @@ class Accounts:
         )
 
     async def receive_connector(
-        self, account: Record, message: ChannelMessage | None, cursor: str | None, context: dict[str, str] | None
+        self,
+        account: Record,
+        message: ChannelMessage | None,
+        cursor: str | None,
+        context: dict[str, str] | None,
+        *,
+        lease: Lease | None = None,
     ) -> None:
         channel_id, account_id = account["id"], account["app_id"]
         async with self.transaction() as db:
+            if lease is not None and (lease.channel_id != account["id"] or not await lease.owns(db)):
+                raise ChannelError("The channel listener no longer owns the account.", retryable=True)
             if (
                 not (
                     await db.execute(

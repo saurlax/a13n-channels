@@ -13,6 +13,7 @@ from a13n_channels.channels import mqtt
 from a13n_channels.channels.adapter import Adapter, ChannelError, CredentialField
 from a13n_channels.channels.registry import ADAPTERS
 from a13n_channels.connector_accounts import ConnectorInput, save_account
+from a13n_channels.listeners import Lease
 from a13n_channels.routing import RouteInput
 
 
@@ -75,19 +76,30 @@ def test_connector_uses_shared_accounts_ingestion_and_reply(channel_storage, mon
             )
             (account,) = await store.query("SELECT * FROM @channel_accounts WHERE id = ?", view.id)
             assert "credential" not in account["credentials"]
-            await runtime._listen(account)
+            lease = Lease.new(view.id)
+            assert await store.acquire_listener(lease)
+            await runtime._listen(account, lease)
             (message,) = await store.query("SELECT * FROM @connector_messages")
             assert "private-token" not in message["payload"] and "private-token" not in message["context"]
             (delivery,) = await store.query("SELECT message_id FROM @channel_deliveries")
             assert delivery["message_id"] == "test"
             (cursor,) = await store.query("SELECT cursor FROM @connector_accounts")
             assert cursor["cursor"] == "2"
+            successor = Lease.new(view.id)
+            assert not await store.acquire_listener(successor)
+            await store.query("UPDATE @listener_leases SET expires_at = clock_timestamp() WHERE token = ?", lease.token)
+            assert await store.acquire_listener(successor)
+            await store.release_listener(lease)
+            with pytest.raises(ChannelError, match="no longer owns"):
+                await store.receive_connector(account, None, "stale", None, lease=lease)
+            assert (await store.query("SELECT cursor FROM @connector_accounts"))[0]["cursor"] == "2"
+            await store.receive_connector(account, None, "next", None, lease=successor)
             assert await store.rename(scope.workspace_id, view.id, "Renamed connector")
             (renamed,) = await store.query("SELECT * FROM @channel_accounts WHERE id = ?", view.id)
             assert (renamed["name"], renamed["credentials"], renamed["cursor"]) == (
                 "Renamed connector",
                 account["credentials"],
-                "2",
+                "next",
             )
             assert await runtime.send_reply(account, "test", "Hello") == "reply-id"
             assert replies == [("test", "Hello", {"reply_token": "private-token"})]
