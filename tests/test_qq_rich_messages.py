@@ -385,3 +385,121 @@ def test_qq_sends_cards_markdown_buttons_guild_images_and_interaction_replies():
         QQMedia(type="media", url="https://127.0.0.1/private.png")
     with pytest.raises(ValueError, match="requires an HTTPS URL"):
         QQReply(rich=QQMedia(type="media", path="/photo.png"))
+
+
+def test_read_qq_attachment_creates_parent_and_returns_structured_errors(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from a13n_harness.environment.models import EnvironmentError
+
+    from a13n_channels import tools
+
+    payload = json.dumps(
+        {
+            "attachments": [{"kind": "file", "media_type": "application/pdf", "filename": "notice.pdf", "size": 5}],
+            "qq_context": "sealed",
+        }
+    )
+
+    class FakeStore:
+        async def query(self, _sql, *_args):
+            return [{"payload": payload}]
+
+        def qq_message_context(self, _account, _message_id, _context):
+            return {"urls": ["https://grouptalk.c2c.qq.com/file?rkey=private"]}
+
+    account = {"id": "channel", "app_id": "bot", "platform": "qq"}
+    mkdirs = []
+    writes = []
+    downloads = []
+
+    @asynccontextmanager
+    async def ok_download(url, authorize_url):
+        authorize_url(url)
+        downloads.append(url)
+        yield httpx.Response(200, content=b"hello")
+
+    @asynccontextmanager
+    async def timeout_download(_url, _authorize_url):
+        raise TimeoutError
+        yield  # pragma: no cover
+
+    def make_ctx(mkdir_fn, write_fn):
+        return SimpleNamespace(
+            deps=SimpleNamespace(
+                configuration=SimpleNamespace(authorize_url=lambda _url: None),
+                environment=SimpleNamespace(files=SimpleNamespace(mkdir=mkdir_fn, write_bytes_stream=write_fn)),
+            )
+        )
+
+    async def exercise():
+        async def ok_mkdir(path, *, parents=False, exist_ok=False):
+            mkdirs.append((path, parents, exist_ok))
+
+        async def ok_write(path, stream, *, mode):
+            data = b"".join([chunk async for chunk in stream])
+            writes.append((path, data, mode))
+
+        monkeypatch.setattr(tools, "open_attachment", ok_download)
+        saved = await tools.read_qq_attachment(
+            make_ctx(ok_mkdir, ok_write),
+            FakeStore(),
+            account,
+            "private",
+            "room",
+            "msg-1",
+            1,
+            "/workspace/sub/notice.pdf",
+        )
+        assert saved == {
+            "kind": "file",
+            "media_type": "application/pdf",
+            "filename": "notice.pdf",
+            "size": 5,
+            "path": "/workspace/sub/notice.pdf",
+        }
+        assert mkdirs == [("/workspace/sub", True, True)]
+        assert writes == [("/workspace/sub/notice.pdf", b"hello", "create")]
+        assert len(downloads) == 1
+
+        async def denied_mkdir(path, *, parents=False, exist_ok=False):
+            raise EnvironmentError("denied", code="environment_denied")
+
+        denied = await tools.read_qq_attachment(
+            make_ctx(denied_mkdir, ok_write),
+            FakeStore(),
+            account,
+            "private",
+            "room",
+            "msg-1",
+            1,
+            "/workspace/denied/notice.pdf",
+        )
+        assert denied["status"] == "failed"
+        assert denied["path"] == "/workspace/denied/notice.pdf"
+        assert denied["error"]["code"] == "environment_denied"
+        assert len(downloads) == 1
+
+        monkeypatch.setattr(tools, "open_attachment", timeout_download)
+        timed_out = await tools.read_qq_attachment(
+            make_ctx(ok_mkdir, ok_write),
+            FakeStore(),
+            account,
+            "private",
+            "room",
+            "msg-1",
+            1,
+            "/workspace/sub/notice.pdf",
+        )
+        assert timed_out["status"] == "failed"
+        assert timed_out["error"]["code"] == "timeout"
+
+    asyncio.run(exercise())
+    delivery_tools = {tool.name: tool for tool in ChannelTools("c", ChannelToolFactory()).get_capabilities()[0].tools}
+    workspace_tools = {
+        tool.name: tool
+        for tool in tools.WorkspaceChannelTools("c", ChannelToolFactory(), frozenset()).get_capabilities()[0].tools
+    }
+    assert delivery_tools["channel_get_attachment"].max_retries == 3
+    assert workspace_tools["channel_read_attachment"].max_retries == 3
