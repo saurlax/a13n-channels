@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import posixpath
 from contextlib import aclosing
 from hashlib import sha256
 from typing import TYPE_CHECKING, Annotated
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 
 FACTORY_KEY = "saurlax.channels"
 DELIVERY_FACTORY_KEY = "saurlax.channels.delivery"
+ATTACHMENT_TIMEOUT_SECONDS = 120
 type MessageId = Annotated[str, Field(min_length=1, max_length=1024)]
 type AttachmentIndex = Annotated[int, Field(ge=1, le=16)]
 type EnvironmentPath = Annotated[str, Field(min_length=1, max_length=1024)]
@@ -158,6 +160,10 @@ async def history_message(store, account, kind: str, conversation_id: str, messa
     return json.loads(rows[0]["payload"])
 
 
+class _AttachmentTooLarge(Exception):
+    pass
+
+
 async def read_qq_attachment(
     ctx: RunContext[AgentContext],
     store,
@@ -183,24 +189,55 @@ async def read_qq_attachment(
     limit = 10 << 20 if inline_image else MEDIA_LIMITS.get(metadata["kind"], MEDIA_LIMITS["image"])
     if metadata.get("size", 0) > limit:
         raise ModelRetry("This attachment exceeds the size limit for this operation. Use save_path for large images.")
+    path_field = {"path": save_path} if save_path is not None else {}
+    if not inline_image and save_path is not None:
+        parent = posixpath.dirname(posixpath.normpath(save_path))
+        if (
+            parent not in {"", "/"}
+            and posixpath.dirname(parent) != "/"
+            and hasattr(ctx.deps.environment.files, "mkdir")
+        ):
+            try:
+                await ctx.deps.environment.files.mkdir(parent, parents=True, exist_ok=True)
+            except EnvironmentError as error:
+                if error.code not in {"environment_permission_denied", "environment_unsupported"}:
+                    return {"status": "failed", **path_field, "error": error.safe_projection()}
     try:
         context = store.qq_message_context(account, message_id, payload["qq_context"])
         url = context["urls"][index - 1]
-        async with asyncio.timeout(45), open_attachment(url, ctx.deps.configuration.authorize_url) as response:
+        async with (
+            asyncio.timeout(ATTACHMENT_TIMEOUT_SECONDS),
+            open_attachment(url, ctx.deps.configuration.authorize_url) as response,
+        ):
             if response.status_code != 200:
-                raise ModelRetry("QQ could not serve this attachment. Ask the sender to resend it.")
+                return {
+                    "status": "failed",
+                    **path_field,
+                    "error": {
+                        "code": "qq_unavailable",
+                        "message": "QQ could not serve this attachment. Ask the sender to resend it.",
+                        "http_status": response.status_code,
+                    },
+                }
             if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                raise ModelRetry("QQ returned an unsupported attachment encoding.")
+                return {
+                    "status": "failed",
+                    **path_field,
+                    "error": {
+                        "code": "unsupported_encoding",
+                        "message": "QQ returned an unsupported attachment encoding.",
+                    },
+                }
             length = response.headers.get("Content-Length")
             if length is not None and int(length) > limit:
-                raise ModelRetry("This attachment exceeds the size limit for this operation.")
+                raise _AttachmentTooLarge
 
             async def chunks():
                 size = 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if size > limit:
-                        raise ModelRetry("This attachment exceeds the size limit for this operation.")
+                        raise _AttachmentTooLarge
                     yield chunk
 
             if inline_image:
@@ -210,10 +247,32 @@ async def read_qq_attachment(
                 )
             await ctx.deps.environment.files.write_bytes_stream(save_path, chunks(), mode="create")
             return {**metadata, "path": save_path}
-    except (EnvironmentError, httpx.HTTPError, ValueError, OSError, ServiceError, IndexError):
-        raise ModelRetry(
-            "The QQ attachment could not be read or saved. Check its availability and the Environment path."
-        ) from None
+    except _AttachmentTooLarge:
+        return {
+            "status": "failed",
+            **path_field,
+            "error": {
+                "code": "size_limit_exceeded",
+                "message": "This attachment exceeds the size limit for this operation.",
+            },
+        }
+    except EnvironmentError as error:
+        return {"status": "failed", **path_field, "error": error.safe_projection()}
+    except TimeoutError:
+        return {
+            "status": "failed",
+            **path_field,
+            "error": {"code": "timeout", "message": "Timed out downloading or saving the QQ attachment."},
+        }
+    except (httpx.HTTPError, ValueError, OSError, ServiceError, IndexError):
+        return {
+            "status": "failed",
+            **path_field,
+            "error": {
+                "code": "attachment_failed",
+                "message": "The QQ attachment could not be read or saved. Check its availability and the Environment path.",
+            },
+        }
 
 
 async def prepare_qq_send(
@@ -261,7 +320,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
                     Tool(self.channel_list_conversations),
                     Tool(self.channel_read_messages),
                     Tool(self.channel_read_message),
-                    Tool(self.channel_read_attachment),
+                    Tool(self.channel_read_attachment, max_retries=3),
                     Tool(self.channel_send_proactive),
                 ],
             )
@@ -427,7 +486,7 @@ class ChannelTools(AbstractHarnessPlugin):
                 tools=[
                     Tool(self.channel_list_messages),
                     Tool(self.channel_get_message),
-                    Tool(self.channel_get_attachment),
+                    Tool(self.channel_get_attachment, max_retries=3),
                     Tool(self.channel_send_message),
                 ],
             )
