@@ -340,7 +340,11 @@ function TranscriptPage({ selection, back, language }: {
       setHistory({ messages: latest.messages, before: latest.next_before, accountId, generation });
       return;
     }
-    setHistory(current => current && { ...current, messages: mergeMessages(current.messages, latest.messages) });
+    setHistory(current => current && {
+      ...current,
+      messages: mergeMessages(current.messages, latest.messages),
+      before: current.messages.length ? current.before : latest.next_before,
+    });
   }, [query.data]);
 
   React.useLayoutEffect(() => {

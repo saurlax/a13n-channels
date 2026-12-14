@@ -70,9 +70,11 @@ window.channelFixture = (path, signal) => {
     const messages = account === "A"
       ? Array.from({ length: 12 }, (_, i) => message(`A-current-${i}`, true))
       : [message(burst ? "B-burst-top" : "B-current", true)];
-    const page = { conversation, messages, next_before: account === "A" ? "a-earlier" : burst ? "burst-0" : "b-delayed" };
+    const page = { conversation, messages, has_more: true, next_before: account === "A" ? "a-earlier" : burst ? "burst-0" : "b-delayed" };
     if (account === "A" && !initialTranscript) {
-      return new Promise(resolve => { initialTranscript = () => resolve(page); });
+      return new Promise(resolve => {
+        initialTranscript = () => resolve({ conversation, messages: [], has_more: false, next_before: null });
+      });
     }
     return page;
   }
@@ -122,6 +124,17 @@ async function waitFor(condition, description) {
 async function smoke() {
   await waitFor(() => names().length === 200, "the first page");
   check(document.querySelector("h1").textContent === "Channels", "Channels page title changed");
+  const inset = document.querySelector('[data-slot="sidebar-inset"]');
+  inset.style.width = "480px";
+  const list = document.querySelector(".a13n-msg-list");
+  const row = list.querySelector("tbody tr");
+  const latest = row.querySelector(".a13n-msg-latest");
+  const rowStyle = getComputedStyle(row);
+  const contentWidth = row.clientWidth - parseFloat(rowStyle.paddingLeft) - parseFloat(rowStyle.paddingRight);
+  check(list.clientWidth < 560 && getComputedStyle(latest).flexBasis === "100%" &&
+    Math.abs(latest.getBoundingClientRect().width - contentWidth) <= 2,
+    "The latest-message cell does not span the narrow row");
+  inset.style.removeProperty("width");
   document.querySelector(".a13n-msg-more button").click();
   await waitFor(() => names().length === 205, "205 conversations");
   check(names().includes("Deleted account row") && names().includes("Old binding row"), "Older fixture rows are missing");
@@ -136,7 +149,9 @@ async function smoke() {
   await waitFor(() => initialTranscript && backLink(), "the transcript loading header");
   const loadingBackTop = backLink().getBoundingClientRect().top;
   initialTranscript();
+  await waitFor(() => includes("No messages in this conversation"), "the empty transcript");
   await waitFor(() => includes("A-current-11"), "account A transcript");
+  check(document.querySelector(".a13n-chat-earlier button"), "The first burst lost its earlier-message cursor");
   check(!document.querySelector("nav") && backLink().textContent.trim() === "Messages",
     "Detail page navigation changed");
   const viewport = document.querySelector(".a13n-chat-viewport");

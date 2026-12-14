@@ -215,6 +215,7 @@ Index(
     conversations.c.latest_sequence,
 )
 Index(database.name("conversations_channel"), conversations.c.channel_id)
+Index(database.name("conversations_latest_message"), conversations.c.latest_message_id, unique=True)
 
 ACCOUNTS_VIEW = """
     SELECT id, organization_id, workspace_id, name, app_id, 'qq' AS platform,

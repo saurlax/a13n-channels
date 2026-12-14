@@ -310,6 +310,7 @@ class ChannelsRuntime:
                        SELECT * FROM @channel_messages
                        WHERE workspace_id = ? AND channel_id = ? AND account_id = ?
                          AND direction = 'incoming' AND external_message_id = ?
+                       FOR KEY SHARE
                    ), claim AS (
                        INSERT INTO @channel_message_contexts AS current (message_id, reply_sequence)
                        SELECT id, 1 FROM source

@@ -4,6 +4,7 @@ import asyncio
 import json
 import posixpath
 from contextlib import aclosing
+from datetime import UTC
 from hashlib import sha256
 from typing import TYPE_CHECKING, Annotated
 
@@ -382,7 +383,7 @@ class WorkspaceChannelTools(AbstractHarnessPlugin):
             {
                 "kind": row["kind"],
                 "conversation_id": row["conversation_id"],
-                "latest_at": row["latest_sent_at"].isoformat(),
+                "latest_at": row["latest_sent_at"].astimezone(UTC).isoformat(),
             }
             for row in rows
         ]

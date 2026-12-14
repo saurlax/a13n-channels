@@ -49,7 +49,7 @@ try {
   });
   const result = spawnSync(browser, [
     "--headless=new", "--disable-gpu", "--no-first-run", "--disable-background-networking",
-    "--allow-file-access-from-files", "--dump-dom", "--virtual-time-budget=25000", "--window-size=820,700",
+    "--allow-file-access-from-files", "--dump-dom", "--virtual-time-budget=30000", "--window-size=820,700",
     `--user-data-dir=${join(root, "browser")}`, pathToFileURL(join(root, "dist", "index.html")).href,
   ], { encoding: "utf8", timeout: 45000, windowsHide: true });
   if (result.error) throw result.error;

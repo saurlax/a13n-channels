@@ -142,6 +142,7 @@ function ChannelEditorHeader({ account, label, text, titleId }: {
       }));
       dialog.current?.close();
       void client.invalidateQueries({ queryKey });
+      void client.invalidateQueries({ queryKey: app.queryKey("channel-conversations") });
     } catch {
       setError(text.renameError);
     } finally {
@@ -224,6 +225,7 @@ function DeleteChannelDialog({ account, text, dismiss, onDeleted }: {
       return;
     }
     void client.invalidateQueries({ queryKey: app.queryKey("channel-accounts") });
+    void client.invalidateQueries({ queryKey: app.queryKey("channel-conversations") });
     onDeleted();
   }
 

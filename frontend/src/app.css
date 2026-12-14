@@ -386,7 +386,7 @@
 
 @container (width < 560px) {
   .a13n-msg-list .a13n-msg-identity,
-  .a13n-msg-list .a13n-msg-latest {
+  .a13n-msg-list td.a13n-msg-latest {
     flex: 1 1 100%;
   }
 }

@@ -132,6 +132,7 @@ def upgrade() -> None:
         migration_name("conversations_workspace"), conversations, ["workspace_id", "latest_sent_at", "latest_sequence"]
     )
     op.create_index(migration_name("conversations_channel"), conversations, ["channel_id"])
+    op.create_index(migration_name("conversations_latest_message"), conversations, ["latest_message_id"], unique=True)
 
     connection = op.get_bind()
     prepare_legacy_history(connection)
@@ -159,8 +160,9 @@ def downgrade() -> None:
     sends = migration_name("channel_sends")
     deliveries = migration_name("channel_deliveries")
     qq_accounts = migration_name("qq_accounts")
+    accounts = ", ".join(migration_name(f"{platform}_accounts") for platform in LEGACY_PLATFORMS)
     op.execute(f"""
-        LOCK TABLE {qq_accounts}, {deliveries}, {sends}, {messages}, {conversations}, {contexts}
+        LOCK TABLE {accounts}, {deliveries}, {sends}, {messages}, {conversations}, {contexts}
         IN SHARE ROW EXCLUSIVE MODE
     """)
     unrecoverable = op.get_bind().scalar(
