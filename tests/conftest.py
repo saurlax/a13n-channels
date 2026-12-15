@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 
 import pytest
 from a13n_service.distribution import OSS
@@ -11,6 +12,10 @@ from pydantic import SecretStr
 from sqlalchemy import text
 
 from a13n_channels.database import database
+
+if sys.platform == "win32":
+    # psycopg async connections require a selector loop on Windows.
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 
 @pytest.fixture(scope="session")

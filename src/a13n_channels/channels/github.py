@@ -1,4 +1,4 @@
-"""Poll GitHub issue and pull request activity under a user or installation identity."""
+"""Receive GitHub App webhooks and poll classic user notifications."""
 
 import asyncio
 import re
@@ -15,6 +15,15 @@ from a13n_channels.messages import ChannelMessage, conversation_title
 
 GITHUB_API = "https://api.github.com"
 GITHUB_KINDS = ("issue", "pull_request")
+GITHUB_WEBHOOK_EVENTS = frozenset(
+    {
+        "issues",
+        "issue_comment",
+        "pull_request",
+        "pull_request_review",
+        "pull_request_review_comment",
+    }
+)
 type GitHubPlatform = Literal["github", "github_app"]
 type RepositoryName = Annotated[str, StringConstraints(max_length=150, pattern=r"^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$")]
 LOGIN_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
@@ -24,12 +33,14 @@ def stamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class GitHubCredentials(BaseModel, extra="forbid"):
+class GitHubFields(BaseModel, extra="forbid"):
     token: Annotated[SecretStr, Field(max_length=1024)] | None = None
     app_id: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,19}$")] | None = None
     installation_id: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,19}$")] | None = None
     private_key: Annotated[SecretStr, Field(max_length=16384)] | None = None
 
+
+class GitHubCredentials(GitHubFields):
     @model_validator(mode="after")
     def credentials(self):
         app_fields = (self.app_id, self.installation_id, self.private_key)
@@ -42,7 +53,8 @@ class GitHubCredentials(BaseModel, extra="forbid"):
         raise ValueError("Supply a classic token or App ID, installation ID and private key.")
 
 
-class GitHubBind(GitHubCredentials):
+class GitHubBind(GitHubFields):
+    webhook_secret: SecretStr | None = Field(default=None, min_length=1, max_length=1024)
     name: str | None = Field(default=None, min_length=1, max_length=80)
 
 
@@ -101,19 +113,20 @@ class GitHubConnection:
             self.interval = max(self.interval, int(value))
         return result if response else result.json()
 
-    async def pages(self, path, *, params=None, collection=None):
+    async def pages(self, path, *, params=None):
         for page in range(1, 21):
             result = await self.request(
                 "GET", path, params={**(params or {}), "per_page": 100, "page": page}, response=True
             )
             data = result.json()
-            for item in data[collection] if collection else data:
+            for item in data:
                 yield item
             if "next" not in result.links:
                 return
         raise ValueError("GitHub activity exceeded the pagination limit.")
 
-    async def bind(self, body: GitHubBind) -> GitHubBinding:
+    async def bind(self) -> GitHubBinding:
+        body = self.credentials
         if body.token:
             identity = await self.request("GET", "/user")
             await self.request("GET", "/notifications", params={"per_page": 1})
@@ -125,7 +138,7 @@ class GitHubConnection:
             login = app["slug"] + "[bot]"
             identity_id = f"{app['id']}:{body.installation_id}"
         return GitHubBinding(
-            **body.model_dump(exclude={"name"}),
+            **body.model_dump(),
             login=login,
             identity=identity_id,
         )
@@ -151,6 +164,71 @@ class GitHubConnection:
             bot_mentioned=addressed,
             structured=conversation_title(issue.get("title")),
         )
+
+    def webhook_message(self, binding: GitHubBinding, event: str, payload: dict) -> ChannelMessage | None:
+        action = payload["action"]
+        if not isinstance(action, str):
+            raise TypeError("Invalid GitHub action.")
+        match event, action:
+            case "issues", "opened":
+                issue = obj = payload["issue"]
+                category = "opened"
+            case "issue_comment", "created":
+                issue, obj = payload["issue"], payload["comment"]
+                category = "comment"
+            case "pull_request_review", "submitted":
+                issue, obj = payload["pull_request"], payload["review"]
+                category = "review"
+            case "pull_request_review_comment", "created":
+                issue, obj = payload["pull_request"], payload["comment"]
+                category = "inline"
+            case "pull_request", "opened" | "ready_for_review" | "review_requested":
+                issue = obj = payload["pull_request"]
+                category = action
+                if action == "opened" and issue.get("draft") is True:
+                    return None
+                if action == "review_requested":
+                    reviewer = payload.get("requested_reviewer") or {}
+                    if reviewer.get("login", "").casefold() != binding.login.casefold():
+                        return None
+                if action != "opened":
+                    # Identify transitions by signed PR data so changing delivery headers cannot replay them.
+                    updated = issue["updated_at"]
+                    obj = {**issue, "id": f"{issue['id']}:{updated}", "created_at": updated, "user": payload["sender"]}
+                    if action == "review_requested":
+                        obj["body"] = "Review requested for this pull request."
+            case _:
+                return None
+        if event.startswith("pull_request"):
+            issue = {**issue, "pull_request": True}
+        repo = Repository.model_validate(payload["repository"])
+        sender = payload.get("sender") or {}
+        if sender.get("type") == "Bot" or sender.get("login", "").casefold() == binding.login.casefold():
+            return None
+        object_id = issue["id"] if category in {"ready_for_review", "review_requested"} else obj["id"]
+        if any(
+            type(value) is not int or value <= 0 for value in (repo.id, issue["number"], object_id, obj["user"]["id"])
+        ):
+            raise ValueError("Invalid GitHub event identity.")
+        datetime.fromisoformat(obj.get("submitted_at") or obj["created_at"])
+        body = obj.get("body")
+        if body is not None and not isinstance(body, str):
+            raise TypeError("Invalid GitHub event body.")
+        if body is None or not body.strip():
+            if category == "review" and obj["state"] in {"approved", "changes_requested"}:
+                obj = {**obj, "body": obj["state"]}
+            elif category in {"opened", "ready_for_review"}:
+                obj = {**obj, "body": issue["title"]}
+            else:
+                return None
+        for value in (obj["body"], obj["user"]["login"], issue.get("title", "")):
+            if not isinstance(value, str) or "\x00" in value:
+                raise ValueError("Invalid GitHub event text.")
+            value.encode("utf-8")  # Reject unpaired JSON surrogates before PostgreSQL sees them.
+        message = self.project(binding, repo, issue, obj, category, "")
+        if message and action == "review_requested":
+            message.bot_mentioned = True
+        return message
 
     async def scan_thread(self, binding, repo, issue, cursor):
         if message := self.project(binding, repo, issue, issue, "opened", cursor):
@@ -195,34 +273,21 @@ class GitHubConnection:
             raise ValueError("The configured GitHub repository changed identity.")
 
     async def poll(self, binding: GitHubBinding, cursor: str, repositories: set[str]) -> AsyncIterator[ChannelMessage]:
-
-        if binding.token:
-            async for notice in self.pages("/notifications", params={"all": "true", "since": cursor}):
-                repo = Repository.model_validate(notice["repository"])
-                subject = notice["subject"]
-                if repo.full_name.lower() not in repositories or subject["type"] not in {"Issue", "PullRequest"}:
-                    continue
-                match = re.fullmatch(
-                    rf"{re.escape(GITHUB_API)}/repos/{re.escape(repo.full_name)}/(?:issues|pulls)/([1-9][0-9]*)",
-                    subject["url"] or "",
-                    re.IGNORECASE,
-                )
-                if match:
-                    await self.verify_repository(repo)
-                    issue = await self.request("GET", f"/repos/{repo.full_name}/issues/{match[1]}")
-                    async for message in self.scan_thread(binding, repo, issue, cursor):
-                        yield message
-        else:
-            async for item in self.pages("/installation/repositories", collection="repositories"):
-                repo = Repository.model_validate(item)
-                if repo.full_name.lower() not in repositories:
-                    continue
+        async for notice in self.pages("/notifications", params={"all": "true", "since": cursor}):
+            repo = Repository.model_validate(notice["repository"])
+            subject = notice["subject"]
+            if repo.full_name.lower() not in repositories or subject["type"] not in {"Issue", "PullRequest"}:
+                continue
+            match = re.fullmatch(
+                rf"{re.escape(GITHUB_API)}/repos/{re.escape(repo.full_name)}/(?:issues|pulls)/([1-9][0-9]*)",
+                subject["url"] or "",
+                re.IGNORECASE,
+            )
+            if match:
                 await self.verify_repository(repo)
-                async for issue in self.pages(
-                    f"/repos/{repo.full_name}/issues", params={"state": "all", "since": cursor}
-                ):
-                    async for message in self.scan_thread(binding, repo, issue, cursor):
-                        yield message
+                issue = await self.request("GET", f"/repos/{repo.full_name}/issues/{match[1]}")
+                async for message in self.scan_thread(binding, repo, issue, cursor):
+                    yield message
 
     async def listen(
         self,

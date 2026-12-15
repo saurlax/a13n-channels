@@ -13,6 +13,9 @@ const english = {
   rename: "Rename channel", nameRequired: "Enter a channel name.", renameError: "Could not save the channel name. Try again.",
   channelType: "Channel type", qq: "QQ Bot", weixin: "Weixin ClawBot", github: "GitHub", github_app: "GitHub App", status: "Status",
   githubToken: "Classic personal access token", privateKey: "Private key (PEM)",
+  webhookSecret: "Webhook secret", webhookPath: "Webhook callback path",
+  webhook: "Webhook configured", webhookRequired: "Webhook secret required",
+  copyPath: "Copy path", copied: "Copied", copyManually: "Select and copy the path above.",
   keepCurrent: "Leave blank to keep the current value",
   secretPlaceholder: "Leave blank to keep the current AppSecret", remove: "Delete", cancel: "Cancel", save: "Save",
   empty: "No channels yet", unconfigured: "Channels storage is not configured.",
@@ -35,6 +38,9 @@ const chinese: typeof english = {
   rename: "重命名渠道", nameRequired: "请输入渠道名称。", renameError: "无法保存渠道名称，请重试。",
   channelType: "渠道类型", qq: "QQ 机器人", weixin: "微信 ClawBot", github: "GitHub", github_app: "GitHub App", status: "状态",
   githubToken: "Classic PAT", privateKey: "密钥",
+  webhookSecret: "Webhook 密钥", webhookPath: "Webhook 回调路径",
+  webhook: "已配置 Webhook", webhookRequired: "待设置 Webhook 密钥",
+  copyPath: "复制路径", copied: "已复制", copyManually: "请选中并复制上方路径。",
   keepCurrent: "留空则保留当前值",
   secretPlaceholder: "留空则保留现有 AppSecret", remove: "删除", cancel: "取消", save: "保存",
   empty: "暂无渠道", unconfigured: "尚未配置渠道存储。",
@@ -74,6 +80,8 @@ const platformName = (platform: Platform, text: typeof english, connectors: Conn
 
 function ChannelStatus({ state, text }: { state: string; text: typeof english }) {
   const statuses = {
+    webhook: { label: text.webhook, tone: "info" },
+    webhook_required: { label: text.webhookRequired, tone: "warning" },
     connected: { label: text.connected, tone: "success" },
     connecting: { label: text.connecting, tone: "info" },
     reconnecting: { label: text.reconnecting, tone: "info" },
@@ -249,10 +257,33 @@ function DeleteChannelDialog({ account, text, dismiss, onDeleted }: {
   );
 }
 
-function AccountDialog({ action, text, dismiss, requestDelete, qqScanAvailable, connectors }: {
+function WebhookPath({ id, text }: { id: string; text: typeof english }) {
+  const path = "/api/v1/app-webhooks/saurlax.channels/github-app/" + encodeURIComponent(id);
+  const [feedback, setFeedback] = React.useState("");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(path);
+      setFeedback(text.copied);
+    } catch {
+      setFeedback(text.copyManually);
+    }
+  }
+  return <div>
+    <label>{text.webhookPath}
+      <Textarea readOnly rows={2} value={path} onFocus={event => event.currentTarget.select()} />
+    </label>
+    <div className="a13n-channel-webhook-actions">
+      <Button type="button" variant="outline" onClick={copy}>{text.copyPath}</Button>
+      <span role="status">{feedback}</span>
+    </div>
+  </div>;
+}
+
+function AccountDialog({ action, text, dismiss, editChannel, requestDelete, qqScanAvailable, connectors }: {
   action: Action;
   text: typeof english;
   dismiss: () => void;
+  editChannel: (account: Account) => void;
   requestDelete: (account: Account) => void;
   qqScanAvailable: boolean;
   connectors: Connector[];
@@ -385,6 +416,8 @@ function AccountDialog({ action, text, dismiss, requestDelete, qqScanAvailable, 
       if (editing) {
         if (scanPath) body.channel_id = action.account.id;
         if (body.app_secret === "") delete body.app_secret;
+        if (body.private_key === "") delete body.private_key;
+        if (body.webhook_secret === "") delete body.webhook_secret;
       }
       const connectorBody = connector && {
         ...(add ? { name: body.name } : {}),
@@ -403,7 +436,8 @@ function AccountDialog({ action, text, dismiss, requestDelete, qqScanAvailable, 
         return;
       }
       await requireSuccess(response);
-      dismiss();
+      if (add && platform === "github_app") editChannel(await response.json());
+      else dismiss();
     } catch (error) {
       setFailed((githubFields || connector) && error instanceof ApiError ? error.message : true);
     } finally {
@@ -444,9 +478,16 @@ function AccountDialog({ action, text, dismiss, requestDelete, qqScanAvailable, 
           {platform === "github" ? (
             <label>{text.githubToken}<Input name="token" type="password" required autoComplete="new-password" /></label>
           ) : <>
-            <label>App ID<Input name="app_id" required pattern="[0-9]+" /></label>
-            <label>Installation ID<Input name="installation_id" required pattern="[0-9]+" /></label>
-            <label>{text.privateKey}<Textarea name="private_key" required rows={3} /></label>
+            {account && <WebhookPath id={account.id} text={text} />}
+            <label>App ID<Input name="app_id" required pattern="[1-9][0-9]{0,19}" readOnly={editing}
+              defaultValue={account?.account_id?.split(":")[0]} /></label>
+            <label>Installation ID<Input name="installation_id" required pattern="[1-9][0-9]{0,19}" readOnly={editing}
+              defaultValue={account?.account_id?.split(":")[1]} /></label>
+            <label>{text.privateKey}<Textarea name="private_key" maxLength={16384} required={add} rows={3}
+              autoComplete="off" placeholder={editing ? text.keepCurrent : undefined} /></label>
+            <label>{text.webhookSecret}<Input name="webhook_secret" type="password" maxLength={1024}
+              required={add || account?.state === "webhook_required"} autoComplete="new-password"
+              placeholder={account?.state === "webhook" ? text.keepCurrent : undefined} /></label>
           </>}
         </>}
         {qqFields && qqScanAvailable && <label htmlFor={`${titleId}-binding`}>{text.bindingMethod}
@@ -715,9 +756,9 @@ function Channels({ nav }: { nav: React.ReactNode }) {
           </table>
         </div>
       )}
-      {editable && action && <AccountDialog key={action.kind}
+      {editable && action && <AccountDialog key={action.kind === "edit" ? action.account.id : "add"}
         action={action.kind === "edit" ? { ...action, account: withCurrentName(action.account) } : action} text={text}
-        dismiss={() => setAction(null)} requestDelete={setDeleting}
+        dismiss={() => setAction(null)} editChannel={editChannel} requestDelete={setDeleting}
         qqScanAvailable={qq_scan_available} connectors={connectors} />}
       {editable && deleting && <DeleteChannelDialog account={withCurrentName(deleting)} text={text}
         dismiss={() => setDeleting(null)} onDeleted={finishDelete} />}

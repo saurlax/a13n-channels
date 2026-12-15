@@ -1,6 +1,7 @@
 """Workspace channel management and outbound listeners."""
 
 import asyncio
+import hmac
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -11,6 +12,7 @@ import httpx
 import jwt
 from a13n_service.app_definitions import AppDefinition, OrganizationSweep
 from a13n_service.app_plugins import Frontend
+from a13n_service.app_sdk import is_app_enabled
 from a13n_service.infra.db import short_session
 from a13n_service.infra.errors import ServiceError, not_found
 from a13n_service.infra.ids import new_object_id
@@ -18,11 +20,11 @@ from a13n_service.resources.agents import service as agents
 from a13n_service.runs import threads
 from a13n_service.runs.runtime import Runtime
 from a13n_service.tenancy.access import WorkspaceScope, workspace_scope
-from a13n_service.tenancy.app_plugins import app_router, policy
+from a13n_service.tenancy.app_plugins import app_router, app_webhook_router, policy
 from a13n_service.tenancy.authorize import authorize
 from a13n_service.tenancy.requests import Actor, CurrentRuntime, WorkspaceId
 from a13n_service.tenancy.tables import OrganizationRow, WorkspaceRow
-from fastapi import Query
+from fastapi import Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -30,7 +32,15 @@ from websockets.exceptions import WebSocketException
 
 from a13n_channels.accounts import Accounts
 from a13n_channels.channels.adapter import ChannelError, Connection
-from a13n_channels.channels.github import GITHUB_KINDS, GitHubBind, GitHubConnection, GitHubPlatform, stamp
+from a13n_channels.channels.github import (
+    GITHUB_KINDS,
+    GITHUB_WEBHOOK_EVENTS,
+    GitHubBind,
+    GitHubConnection,
+    GitHubCredentials,
+    GitHubPlatform,
+    stamp,
+)
 from a13n_channels.channels.mqtt import MQTTConnection
 from a13n_channels.channels.qq import (
     QQ_CONVERSATION_KINDS,
@@ -73,6 +83,7 @@ from a13n_channels.routing import RouteInput
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY, ChannelToolFactory
 
 log = logging.getLogger(__name__)
+GITHUB_WEBHOOK_LIMIT = 2 * 1024 * 1024
 LEGACY_CONVERSATION_KINDS = {
     "qq": QQ_CONVERSATION_KINDS,
     "weixin": (WEIXIN_CONVERSATION_KIND,),
@@ -155,6 +166,10 @@ class ChannelsRuntime:
             }
         return {row["id"]: row for row in rows if (row["workspace_id"], row["organization_id"]) in scopes}
 
+    async def _listener_accounts(self) -> dict[str, Record]:
+        accounts = await self._enabled_accounts()
+        return {key: row for key, row in accounts.items() if row["platform"] != "github_app"}
+
     def start_listener_supervisor(self) -> None:
         # Only the Service organization sweep calls this, on control and all processes.
         if self.supervisor is None or self.supervisor.done():
@@ -179,7 +194,7 @@ class ChannelsRuntime:
             while True:
                 self.changed.clear()
                 try:
-                    desired = await self._enabled_accounts()
+                    desired = await self._listener_accounts()
                     mqtt_workspaces = {row["workspace_id"] for row in desired.values() if row["platform"] == "mqtt"}
                     subscriptions = await self.store.mqtt_subscriptions(mqtt_workspaces) if mqtt_workspaces else {}
                     for channel_id, member in list(self.members.items()):
@@ -447,6 +462,8 @@ class ChannelsRuntime:
 
     def channel_view(self, row: Record, state: str | None = None) -> ChannelAccount:
         default = "login_required" if row["platform"] == "weixin" and not row["account_id"] else "inactive"
+        if row["platform"] == "github_app":
+            state = "webhook" if row["webhook_configured"] else "webhook_required"
         return ChannelAccount(
             id=row["id"],
             platform=row["platform"],
@@ -463,6 +480,7 @@ class ChannelsRuntime:
 
 def definition() -> AppDefinition:
     router = app_router(APP_ID)
+    webhooks = app_webhook_router(APP_ID)
     channels: ChannelsRuntime | None = None
 
     @asynccontextmanager
@@ -510,8 +528,10 @@ def definition() -> AppDefinition:
         if channels is None:
             return ChannelList(configured=False, accounts=[])
         rows = await channels.store.query(
-            """SELECT id, name, app_id AS account_id, platform FROM @channel_accounts
-               WHERE workspace_id = ? ORDER BY name, id""",
+            """SELECT channel_accounts.id, channel_accounts.name, channel_accounts.app_id AS account_id,
+                      channel_accounts.platform, g.webhook_secret IS NOT NULL AS webhook_configured
+               FROM @channel_accounts LEFT JOIN @github_accounts g USING (id, workspace_id)
+               WHERE workspace_id = ? ORDER BY channel_accounts.name, channel_accounts.id""",
             workspace_id,
         )
         states = await channels.store.listener_states(workspace_id)
@@ -740,6 +760,74 @@ def definition() -> AppDefinition:
         await active.store.delete_route(scope.workspace_id, route_id)
         active.changed.set()
 
+    @webhooks.post("/github-app/{channel_id}", status_code=202, response_class=Response)
+    async def github_webhook(channel_id: ChannelId, request: Request) -> Response:
+        active = require_channels()
+        signature = request.headers.get("x-hub-signature-256", "")
+        if not signature.startswith("sha256="):
+            return Response(status_code=401)
+        try:
+            length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            return Response(status_code=400)
+        if length > GITHUB_WEBHOOK_LIMIT:
+            return Response(status_code=413, headers={"Connection": "close"})
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > GITHUB_WEBHOOK_LIMIT:
+                return Response(status_code=413, headers={"Connection": "close"})
+            raw.extend(chunk)
+        async with active.store.transaction() as db:
+            result = await db.execute(
+                """SELECT * FROM @github_accounts WHERE id = ? AND platform = 'github_app'
+                   AND webhook_secret IS NOT NULL FOR SHARE""",
+                (channel_id,),
+            )
+            account = result.mappings().first()
+            if account is None:
+                return Response(status_code=404)
+            org, workspace = account["organization_id"], account["workspace_id"]
+            secret = active.store.unseal(
+                org, "channels.github_accounts", "webhook_secret", channel_id, account["webhook_secret"]
+            )
+            expected = "sha256=" + hmac.digest(secret, raw, "sha256").hex()
+            if not hmac.compare_digest(signature.encode(), expected.encode()):
+                return Response(status_code=401)
+            target = await db.session.get(WorkspaceRow, workspace)
+            if (
+                target is None
+                or target.archived_at is not None
+                or not await is_app_enabled(
+                    db.session, active.host, APP_ID, workspace_id=workspace, organization_id=org
+                )
+            ):
+                return Response(status_code=404)
+            binding = active.store.github_credentials(account)
+            event = request.headers.get("x-github-event")
+            try:
+                payload = json.loads(raw.decode())
+                if not event or not isinstance(payload, dict):
+                    return Response(status_code=400)
+                handled = event in GITHUB_WEBHOOK_EVENTS
+                if handled or "installation" in payload:
+                    installation = payload.get("installation")
+                    if (
+                        not isinstance(installation, dict)
+                        or type(installation.get("id")) is not int
+                        or str(installation["id"]) != binding.installation_id
+                    ):
+                        return Response(status_code=403)
+                if not handled:
+                    return Response(status_code=204)
+                connection = GitHubConnection(active.http, channel_id, binding)
+                message = connection.webhook_message(binding, event, payload)
+            except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                return Response(status_code=400)
+            if message is None:
+                return Response(status_code=204)
+            stored = await active.store.receive_webhook(db, account, message)
+        return Response(status_code=202 if stored else 204)
+
     async def save_github(platform, body, runtime, actor, workspace_id, channel_id=None):
         scope = await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
@@ -760,12 +848,32 @@ def definition() -> AppDefinition:
             channel_id = new_object_id("gh")
             if not body.name or not body.name.strip():
                 raise ServiceError("invalid_argument", "Enter a channel name.")
+        webhook_secret = previous["webhook_secret"] if previous else None
+        if body.webhook_secret is not None:
+            if platform != "github_app":
+                raise ServiceError("invalid_argument", "Webhook secrets require a GitHub App.")
+            webhook_secret = active.store.seal(
+                scope.organization_id,
+                "channels.github_accounts",
+                "webhook_secret",
+                channel_id,
+                body.webhook_secret.get_secret_value().encode(),
+            )
+        if platform == "github_app" and not webhook_secret:
+            raise ServiceError("invalid_argument", "Enter a GitHub App webhook secret.")
+        fields = body.model_dump(exclude={"name", "webhook_secret"}, exclude_none=True)
+        if previous and platform == "github_app":
+            stored = active.store.github_credentials(previous)
+            if (body.app_id is not None and body.app_id != stored.app_id) or (
+                body.installation_id is not None and body.installation_id != stored.installation_id
+            ):
+                raise ServiceError("invalid_argument", "Use a new channel for a different GitHub identity.")
+            fields = stored.model_dump(exclude={"login", "identity"}) | fields
         try:
-            binding = await GitHubConnection(active.http, channel_id, body).bind(body)
+            supplied = GitHubCredentials.model_validate(fields)
+            binding = await GitHubConnection(active.http, channel_id, supplied).bind()
         except (httpx.HTTPError, jwt.PyJWTError, ValueError, KeyError, TypeError):
-            raise ServiceError(
-                "invalid_argument", "GitHub could not verify the credentials, repositories or allowed users."
-            ) from None
+            raise ServiceError("invalid_argument", "Check the GitHub credentials and installation access.") from None
         if previous and previous["app_id"] != binding.identity:
             raise ServiceError("invalid_argument", "Use a new channel for a different GitHub identity.")
         payload = binding.model_dump(mode="json", exclude={"token", "private_key"}, exclude_none=True)
@@ -783,11 +891,13 @@ def definition() -> AppDefinition:
         try:
             if previous:
                 rows = await active.store.query(
-                    """UPDATE @github_accounts SET credentials = ?, cursor = ?
+                    """UPDATE @github_accounts SET credentials = ?, cursor = ?, webhook_secret = ?
                        WHERE id = ? AND workspace_id = ? AND credentials = ?
-                       RETURNING id, name, app_id AS account_id, platform""",
+                       RETURNING id, name, app_id AS account_id, platform,
+                                 webhook_secret IS NOT NULL AS webhook_configured""",
                     credentials,
                     stamp(),
+                    webhook_secret,
                     channel_id,
                     workspace_id,
                     previous["credentials"],
@@ -796,8 +906,11 @@ def definition() -> AppDefinition:
                     raise ServiceError("conflict", "The GitHub account changed. Reopen the editor and retry.")
             else:
                 rows = await active.store.query(
-                    """INSERT INTO @github_accounts VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                       RETURNING id, name, app_id AS account_id, platform""",
+                    """INSERT INTO @github_accounts
+                          (id, organization_id, workspace_id, name, platform, app_id, credentials, cursor, webhook_secret)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       RETURNING id, name, app_id AS account_id, platform,
+                                 webhook_secret IS NOT NULL AS webhook_configured""",
                     channel_id,
                     scope.organization_id,
                     workspace_id,
@@ -806,6 +919,7 @@ def definition() -> AppDefinition:
                     binding.identity,
                     credentials,
                     stamp(),
+                    webhook_secret,
                 )
         except IntegrityError:
             raise ServiceError("conflict", "This GitHub identity is already connected in the workspace.") from None
@@ -1387,6 +1501,7 @@ def definition() -> AppDefinition:
         name="Channels",
         factory_keys=frozenset({FACTORY_KEY, DELIVERY_FACTORY_KEY}),
         routers=(router,),
+        webhook_routers=(webhooks,),
         startup=startup,
         sweeps=(OrganizationSweep("deliveries", every=1, timeout=DELIVERY_SWEEP_TIMEOUT, run=sweep_deliveries),),
         database=database,

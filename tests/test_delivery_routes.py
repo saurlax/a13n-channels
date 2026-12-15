@@ -29,7 +29,7 @@ from a13n_channels.routing import RouteInput, Source, select_route
 
 
 def channel_input(message):
-    header, text = message.payload.content[0].text.split("\n\n", 1)
+    header, text = message.input.content[0].text.split("\n\n", 1)
     return json.loads(header.splitlines()[0].removeprefix("Channel source: ")), text
 
 
@@ -201,7 +201,7 @@ def test_qq_mention_reaches_model_in_channel_source(
             None,
             None,
             None,
-            inputs.Offered("entry", "message", "workspace", body.payload.model_dump(mode="json")),
+            inputs.Offered("entry", "message", "workspace", body.input.model_dump(mode="json")),
             configuration=None,
         )
         (part,) = parts
@@ -349,7 +349,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
                 "kind": "private",
                 "bot_mentioned": None,
             }
-            header, _ = message.payload.content[0].text.split("\n\n", 1)
+            header, _ = message.input.content[0].text.split("\n\n", 1)
             _, *extra = header.splitlines()
             if platform == "qq" and identifier == "first":
                 assert len(extra) == 1 and extra[0].startswith("Channel attachments: ")
@@ -361,7 +361,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
                 assert "rkey=private" not in extra[0]
             else:
                 assert not extra
-            parts = message.payload.content[1:]
+            parts = message.input.content[1:]
             if image_case == "inline" and identifier == "first":
                 assert [part.asset_id for part in parts] == created_assets
                 assert len(parts) == 4
@@ -787,7 +787,7 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storag
         routes = await store.routes("workspace")
         await deliveries.advance((await jobs())[0], account, routes)
         assert submitted[0][0].agent_id == route.wake_agent_id
-        assert submitted[0][0].payload.content[0].text.endswith(f"\n\n{group.sender_id}: {group.text}")
+        assert submitted[0][0].input.content[0].text.endswith(f"\n\n{group.sender_id}: {group.text}")
         schema = submitted[0][0].options.overrides.output_spec.schema_
         assert schema["properties"] == {"wake": {"type": "boolean"}}
         assert schema["required"] == ["wake"]

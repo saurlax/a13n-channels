@@ -79,6 +79,8 @@ def import_sqlite(path: Path, url: str) -> dict[str, int]:
             for table in tables:
                 name = table.name.removeprefix(database.prefix)
                 columns = [column.name for column in table.c if column.identity is None]
+                if name == "github_accounts":
+                    columns.remove("webhook_secret")
                 if name == "channel_sends":
                     columns = ["delivery_id", "call_id", "text", "status", "message_id"]
                 require_columns(source, name, columns)

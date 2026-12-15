@@ -4,7 +4,7 @@
 
 Channels stores accounts, message history, delivery routes and pending deliveries in Service PostgreSQL. Configure the Service encryption key for bot credentials and private reply data. Service applies the Channels schema migrations when automatic migration is enabled.
 
-Install the same Channels build on every Service process. Use one or more control processes with separate workers, or use the `all` role. Service PostgreSQL coordinates one listener owner per channel account across control processes. Workers read channel history and reply through Channels tools. Replies that need a live connection, such as WeCom, go to the control process that owns it.
+Install the same Channels build on every Service process. Use one or more control processes with separate workers, or use the `all` role. Service PostgreSQL coordinates one listener owner per outbound connection across control processes. Workers read channel history and reply through Channels tools. Replies that need a live connection, such as WeCom, go to the control process that owns it.
 
 Share the Service database, Redis, and encryption keys across all processes. For Console QR pairing behind multiple control replicas, route the pairing requests to the same replica until completion. Apply App migrations and drain the previous Channels build before starting the new replicas. [Deployment design](distributed-deployment.md)
 
@@ -42,9 +42,18 @@ The Console page manages accounts and their connection status. To remove a QQ or
 
 Choose **GitHub** to connect a user with a classic personal access token. Grant `notifications` and the repository permissions needed for reading and commenting. The connector polls that user's notifications without marking them as read.
 
-Choose **GitHub App** to connect an installation with its App ID, installation ID, and PEM private key. Install the App on the selected repositories and grant **Issues** and **Pull requests** permissions for the conversations it should handle. Commenting requires write permission. The connector obtains short-lived installation tokens and polls repository activity.
+Choose **GitHub App** for signed webhooks. Each channel binds one installation. A GitHub App registration has one callback URL, so dedicate the registration to the installation you connect.
 
-For either mode, select the channel account and choose **All**, **Issue**, or **Pull Request** in the route’s **Sources** table. Enter repositories as `owner/repo` in **Conversation**. In **Filters → Allowed users**, add the account and the GitHub usernames that may trigger the route. Separate usernames with commas. GitHub delivery requires both a matching repository and an allowed sender. Polling covers the repositories configured on active routes. The allowlist applies per account. QQ and Weixin sources accept any sender unless an allowlist is set for their account. Issue and PR descriptions, ordinary comments, and PR review text and inline comments use the same conversation as the parent Issue or PR. The mentions filter recognizes the bound GitHub login or App slug and review requests explicitly assigned to that identity when present in polled activity. The send tool posts an ordinary comment to the originating Issue or PR. Polling coverage depends on GitHub notifications for user accounts and the repository activity returned for App installations.
+1. Install the App on the selected repositories. Grant **Issues** and **Pull requests** read access for incoming events and write access for commenting.
+2. In **Add channel → GitHub App**, enter the App ID, installation ID, PEM private key and a unique, high-entropy webhook secret. Save to open the editor and copy the callback path.
+3. In the GitHub App settings, enable webhooks, enter the same secret and set the webhook URL to your public HTTPS origin followed by `/api/v1/app-webhooks/saurlax.channels/github-app/{channel_id}`. Keep SSL verification enabled. [Scope public access to this path](distributed-deployment.md#github-app-ingress).
+4. Subscribe to **Issues** (opened), **Issue comment** (created), **Pull request** (opened, ready for review and review requested for the bot), **Pull request review** (submitted) and **Pull request review comment** (created). Save and check the signed ping in GitHub’s recent deliveries. [GitHub webhook event reference](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+
+**Upgrading an installation** preserves its account, routes and history. Repository polling stops at upgrade. Open any account marked **Webhook secret required**, set the secret and complete steps 3–4. **Webhook configured** means Channels has a secret. Verify connectivity in GitHub. To rotate a secret or key, enter its replacement and leave the other field blank. Update the webhook secret in GitHub at the same time.
+
+For both modes, choose **All**, **Issue** or **Pull Request** under **Sources** and enter repositories as `owner/repo` in **Conversation**. Under **Filters → Allowed users**, add the account and comma-separated GitHub usernames. Channels stores activity for repositories on enabled, authorized routes. Delivery requires both a matching repository and an allowed sender. The mentions filter recognizes the bound login or App slug and review requests assigned to the bot.
+
+Issue and pull request descriptions, comments, reviews and inline comments share the parent conversation, such as `owner/repo#42`. Draft pull requests enter the conversation when marked ready for review. Empty descriptions use the issue or pull request title. Empty reviews record approvals and requests for changes. Channels skips empty comment-only reviews, bot authors and its own messages. The send tool posts a comment on the original issue or pull request. GitHub App replies use short-lived installation tokens.
 
 ### Outbound connectors
 
