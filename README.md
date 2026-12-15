@@ -65,7 +65,7 @@ flowchart LR
 
 ## Build and install
 
-Use Python 3.13, uv, Git, Make, Node.js 24, and pnpm 10.30.3 on Linux or macOS. Prepare a [Service environment](https://github.com/converge-ai-labs/agent-foundation/blob/2746cecd6c920ee683bc545f6c63df46285dd6c8/dev/service/README.md) at the commit pinned in [`.service-ref`](.service-ref).
+Use Python 3.13, uv, Git, Make, Node.js 24, and pnpm 10.30.3 on Linux or macOS. Prepare a [Service environment](https://github.com/converge-ai-labs/agent-foundation/blob/a4cbe3e46278dc17492924279fc11bf09ef9f947/dev/service/README.md) at the commit pinned in [`.service-ref`](.service-ref).
 
 ```bash
 make setup

@@ -4,7 +4,7 @@ Status — Implemented for Service control and worker roles.
 
 Channels supports one or more Service control processes and one or more workers sharing the Service PostgreSQL database. An all-in-one Service process uses the same App code and configuration. Control processes own channel listeners and delivery scheduling. Workers execute Agents and can read channel history and send replies without opening listeners.
 
-The pinned Service runs App startup in both roles and organization sweeps on control and all-in-one processes. Earlier Channels releases started listeners and recovered interrupted sends during every App startup. Control sweeps now start listeners, and send recovery follows each recorded attempt's deadline. [Service App deployment contract](https://github.com/converge-ai-labs/agent-foundation/blob/2746cecd6c920ee683bc545f6c63df46285dd6c8/docs/a13n-service/app-plugins.md#deploy-app-plugins) · [Channels startup](../src/a13n_channels/app.py) · [Delivery](../src/a13n_channels/delivery.py)
+The pinned Service runs App startup in both roles and organization sweeps on control and all-in-one processes. Earlier Channels releases started listeners and recovered interrupted sends during every App startup. Control sweeps now start listeners, and send recovery follows each recorded attempt's deadline. [Service App deployment contract](https://github.com/converge-ai-labs/agent-foundation/blob/a4cbe3e46278dc17492924279fc11bf09ef9f947/docs/a13n-service/app-plugins.md#deploy-app-plugins) · [Channels startup](../src/a13n_channels/app.py) · [Delivery](../src/a13n_channels/delivery.py)
 
 ## Listener ownership
 
