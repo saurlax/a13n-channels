@@ -10,6 +10,9 @@ def test_entry_point_discovery_and_packaged_frontend():
     discovered = next(item for item in discover_apps() if item.app_id == "saurlax.channels")
     assert discovered.distribution == installed.name
     assert discovered.version == installed.version
+    webhook = discovered.definition.webhook_routers[0].routes[0]
+    assert webhook.path == "/api/v1/app-webhooks/saurlax.channels/github-app/{channel_id}"
+    assert webhook.methods == {"POST"}
     frontend = discovered.definition.frontend
     assert frontend is not None and frontend.bridge == 1
     root = resources.files(frontend.package).joinpath(frontend.directory)
@@ -17,4 +20,6 @@ def test_entry_point_discovery_and_packaged_frontend():
     assert "@a13n/console" in script
     assert "createRoot" not in script and "react/jsx-runtime" not in script
     assert "/conversations/messages?" in script and "Load earlier messages" in script
+    assert "webhook_secret" in script and "Webhook configured" in script
+    assert "/api/v1/app-webhooks/saurlax.channels/github-app/" in script
     assert ".a13n-chat-bubble" in root.joinpath("index.css").read_text(encoding="utf-8")
