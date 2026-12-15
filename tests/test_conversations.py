@@ -755,7 +755,7 @@ def test_unified_migration_refuses_unrecoverable_outgoing_history(
             command.downgrade(config, "b87158095592")
         connection.rollback()
         assert snapshot() == before
-        assert connection.scalar(text(f"SELECT version_num FROM {database.version_table}")) == "a84e2d719f56"
+        assert connection.scalar(text(f"SELECT version_num FROM {database.version_table}")) == "381fb7d2046c"
         for platform in LEGACY_PLATFORMS:
             assert (
                 connection.scalar(text("SELECT to_regclass(:name)"), {"name": database.name(f"{platform}_messages")})
@@ -779,7 +779,11 @@ def test_sqlite_import_backfills_unified_history(channels_database_url, channel_
         unchanged = [
             (
                 name,
-                [column.name for column in database.metadata.tables[database.name(name)].c if column.identity is None],
+                [
+                    column.name
+                    for column in database.metadata.tables[database.name(name)].c
+                    if column.identity is None and column.name != "webhook_secret"
+                ],
             )
             for name in UNCHANGED_TABLES
         ]

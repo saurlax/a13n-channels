@@ -638,13 +638,23 @@ class Accounts:
         return GitHubBinding.model_validate(data)
 
     async def github_repositories(self, account: Record) -> set[str]:
+        return self._github_repositories(account, await self.routes(account["workspace_id"]))
+
+    @staticmethod
+    def _github_repositories(account: Record, routes: list[Route]) -> set[str]:
         return {
             source.repository.lower()
-            for route in await self.routes(account["workspace_id"])
+            for route in routes
             if route.enabled and route.principal_id and route.allowed_users.get(account["id"])
             for source in route.sources
             if source.channel_id == account["id"] and source.repository
         }
+
+    async def receive_webhook(self, db: QuerySession, account: Record, message: ChannelMessage) -> bool:
+        routes = await read_routes(db, account["workspace_id"])
+        if message.conversation_id.rpartition("#")[0].lower() not in self._github_repositories(account, routes):
+            return False
+        return await self._receive_message(db, account, message, None)
 
     async def receive_github(
         self, account: Record, message: ChannelMessage | None, cursor: str | None, *, lease: Lease | None = None

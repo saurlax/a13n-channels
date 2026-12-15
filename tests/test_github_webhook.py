@@ -1,0 +1,225 @@
+import asyncio
+import hmac
+import json
+from contextlib import AsyncExitStack
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+from a13n_harness.plugin_factories import build_harness_plugin_factory_catalog
+from a13n_service.distribution import OSS
+from a13n_service.infra.http import install_error_envelope
+from a13n_service.migrations import apps
+from a13n_service.settings import Database
+from a13n_service.tenancy.authorize import Grant, Principal
+from alembic import command
+from fastapi import FastAPI
+from pydantic import SecretStr
+from sqlalchemy import text
+from test_delivery_routes import store_for
+from test_github import AUTHOR, CURSOR
+
+from a13n_channels import app
+from a13n_channels.channels.github import GitHubConnection
+from a13n_channels.database import database
+from a13n_channels.routing import RouteInput, Source
+
+
+def test_github_app_webhook(channel_storage, monkeypatch):
+    org, workspace = "org_1123456789abcdef0123", "ws_1123456789abcdef0123"
+    store = store_for(channel_storage)
+    definition = app.definition()
+    actor = Principal("owner", "user", (Grant(org, None, frozenset({"read", "write"})),))
+    runtime = SimpleNamespace(
+        storage=channel_storage,
+        keys=store.keys,
+        plugins=build_harness_plugin_factory_catalog(plugin_keys=(app.APP_ID, "saurlax.channels.delivery")),
+        access=SimpleNamespace(
+            authenticator=SimpleNamespace(authenticate=AsyncMock(return_value=SimpleNamespace(principal=actor)))
+        ),
+        apps=SimpleNamespace(require=lambda app_id: app_id),
+        redis=SimpleNamespace(eval=AsyncMock(return_value=(1, 60))),
+    )
+    api = FastAPI()
+    api.state.runtime = runtime
+    api.include_router(definition.routers[0])
+    api.include_router(definition.webhook_routers[0])
+    install_error_envelope(api)
+    repo = {"id": 1, "full_name": "owner/repo"}
+
+    async def request(self, method, path, **kwargs):
+        if path == "/app":
+            return {"id": 12, "slug": "channel"}
+        if path == "/app/installations/34/access_tokens":
+            return {"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"}
+        if path == "/app/installations/35/access_tokens":
+            return {"token": "other-token", "expires_at": "2099-01-01T00:00:00Z"}
+        assert await self.token() == "installation-token"
+        if path == "/repos/owner/repo":
+            return repo
+        assert path == "/repos/owner/repo/issues/42/comments" and method == "POST"
+        return {"id": 123}
+
+    monkeypatch.setattr(GitHubConnection, "request", request)
+    monkeypatch.setattr(GitHubConnection, "app_jwt", lambda self: "jwt")
+
+    async def exercise():
+        await store.query(
+            "INSERT INTO organizations (id, name, settings) VALUES (?, 'GitHub', CAST(? AS jsonb))",
+            org,
+            json.dumps({"app_plugins": {"enabled": [app.APP_ID]}}),
+        )
+        await store.query("INSERT INTO workspaces (id, organization_id, name) VALUES (?, ?, 'GitHub')", workspace, org)
+        async with AsyncExitStack() as stack:
+            await definition.startup(runtime, stack)
+            active = runtime.plugins.require(app.APP_ID).channels
+            client = await stack.enter_async_context(
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://service")
+            )
+            prefix = "/api/v1/apps/saurlax.channels"
+            headers = {"X-Workspace-ID": workspace}
+            accounts = prefix + "/github_app/accounts"
+            body = {
+                "name": "GitHub",
+                "app_id": "12",
+                "installation_id": "34",
+                "private_key": "test-private",
+                "webhook_secret": "test-secret",
+            }
+            missing = {k: v for k, v in body.items() if k != "webhook_secret"}
+            invalid = await client.post(accounts, headers=headers, json=missing)
+            assert invalid.status_code == 400 and "test-private" not in invalid.text
+            response = await client.post(accounts, headers=headers, json=body)
+            assert response.status_code == 201, response.text
+            assert response.json()["state"] == "webhook"
+            assert "test-private" not in response.text and "test-secret" not in response.text
+            channel = response.json()["id"]
+            path = f"/api/v1/app-webhooks/saurlax.channels/github-app/{channel}"
+            edit = accounts + "/" + channel
+            assert channel not in await active._enabled_accounts()
+            (original,) = await store.query("SELECT * FROM @github_accounts")
+            assert "test-secret" not in original["webhook_secret"] and "test-private" not in original["credentials"]
+            await store.query("UPDATE @github_accounts SET webhook_secret = NULL")
+            result = await client.get(prefix + "/accounts", headers=headers)
+            assert result.json()["accounts"][0]["state"] == "webhook_required"
+
+            async def post(event, payload, secret="test-secret", url=path):
+                data = payload if isinstance(payload, bytes) else json.dumps(payload, indent=2).encode()
+                signed = {"X-GitHub-Event": event}
+                if secret:
+                    signed["X-Hub-Signature-256"] = "sha256=" + hmac.digest(secret.encode(), data, "sha256").hex()
+                return (await client.post(url, headers=signed, content=data)).status_code
+
+            assert await post("ping", {}) == 404
+            assert (await client.patch(edit, headers=headers, json={"webhook_secret": "new-secret"})).status_code == 200
+            assert await post("ping", {}) == 401
+            assert await post("ping", {}, "new-secret") == 204
+            (updated,) = await store.query("SELECT * FROM @github_accounts")
+            assert store.github_credentials(updated).private_key.get_secret_value() == "test-private"
+            assert (await client.patch(edit, headers=headers, json={"installation_id": "35"})).status_code == 400
+            assert (
+                await client.patch(edit, headers=headers, json={"webhook_secret": "test-secret"})
+            ).status_code == 200
+            assert (await client.patch(edit, headers=headers, json={"private_key": "replacement"})).status_code == 200
+            (account,) = await store.query("SELECT * FROM @github_accounts")
+            assert store.github_credentials(account).private_key.get_secret_value() == "replacement"
+            assert await post("ping", {}) == 204
+            assert await post("ping", {}, url=path + "missing") == 404
+            assert await post("ping", b"{", None) == 401
+            assert await post("ping", b"{", "invalid") == 401
+            assert await post("ping", b"{") == 400
+            assert await post("ping", b"x" * (2 * 1024 * 1024 + 1)) == 413
+            assert await post("issues", {"action": "opened"}) == 400
+            assert await post("issues", {"installation": {"id": 99}}) == 403
+
+            route = RouteInput(
+                name="GitHub",
+                agent_id="agent",
+                wake_agent_id="wake",
+                multiparty_messages="mentions",
+                sources=[Source(channel_id=channel, kind="*", conversation_id="*", repository="Owner/Repo")],
+                allowed_users={channel: ["Caller"]},
+            )
+            await store.save_route(workspace, "github", route, "owner", True)
+            issue = {
+                "id": 2,
+                "number": 42,
+                "title": "Title",
+                "body": "@channel hello",
+                "user": AUTHOR,
+                "created_at": CURSOR,
+                "updated_at": CURSOR,
+            }
+            payload = {
+                "repository": repo,
+                "installation": {"id": 34},
+                "sender": AUTHOR,
+                "issue": issue,
+                "action": "opened",
+            }
+            assert await post("issues", dict(payload, issue=dict(issue, id="bad"))) == 400
+            assert sorted(await asyncio.gather(post("issues", payload), post("issues", payload))) == [202, 204]
+            assert await post("push", {}) == 204
+            assert await post("issues", dict(payload, action="edited")) == 204
+            for login, kind in [("other", "Bot"), ("channel[bot]", "User")]:
+                assert (
+                    await post(
+                        "issues", dict(payload, issue=dict(issue, id=3, user=dict(AUTHOR, login=login, type=kind)))
+                    )
+                    == 204
+                )
+            assert await post("issues", dict(payload, repository=dict(repo, id=5, full_name="owner/other"))) == 204
+            assert len(await store.query("SELECT * FROM @channel_messages")) == 1
+            await post("issues", dict(payload, issue=dict(issue, id=4, user=dict(AUTHOR, login="unknown"))))
+            await post("issues", dict(payload, issue=dict(issue, id=5, body="no mention")))
+            assert len(await store.query("SELECT * FROM @channel_deliveries")) == 1
+            assert await active.send_reply(account, "1:opened:2", "reply") == "123"
+            pull = dict(payload, pull_request=dict(issue, id=6), issue=dict(issue, pull_request={}))
+            assert (
+                await post("pull_request", dict(pull, action="review_requested", requested_reviewer={"login": "other"}))
+                == 204
+            )
+            for event, action, fields in [
+                ("issue_comment", "created", {"comment": issue}),
+                ("pull_request", "opened", {}),
+                ("pull_request", "ready_for_review", {}),
+                ("pull_request_review", "submitted", {"review": dict(issue, submitted_at=CURSOR)}),
+                ("pull_request_review_comment", "created", {"comment": issue}),
+                ("pull_request", "review_requested", {"requested_reviewer": {"login": "Channel[bot]"}}),
+            ]:
+                assert await post(event, dict(pull, action=action, **fields)) == 202
+            jobs = await store.query("SELECT * FROM @channel_deliveries")
+            assert len(jobs) == 7 and sum(job["kind"] == "pull_request" for job in jobs) == 6
+            assert all(job["status"] == "wake_queued" and job["conversation_id"] == "owner/repo#42" for job in jobs)
+            await store.query("UPDATE @github_accounts SET platform='github' WHERE id=?", channel)
+            assert await post("ping", {}) == 404
+            assert channel in await active._enabled_accounts()
+            await store.query("UPDATE @github_accounts SET platform='github_app' WHERE id=?", channel)
+            await store.query("UPDATE workspaces SET archived_at=now() WHERE id=?", workspace)
+            assert await post("ping", {}) == 404
+            await store.query("UPDATE workspaces SET archived_at=NULL WHERE id=?", workspace)
+            await store.query("UPDATE organizations SET settings='{}' WHERE id=?", org)
+            assert await post("ping", {}) == 404
+        await channel_storage.close()
+
+    asyncio.run(exercise())
+
+
+def test_github_webhook_upgrade_preserves_accounts(channels_database_url, channel_storage):
+    settings = Database(url=SecretStr(channels_database_url))
+    table = database.name("github_accounts")
+    with apps.migration_connection(settings, OSS, database) as config:
+        connection = config.attributes["connection"]
+        command.downgrade(config, "a84e2d719f56")
+        try:
+            for platform in ("github", "github_app"):
+                connection.execute(
+                    text(f"INSERT INTO {table} VALUES (:id, 'org', 'ws', 'GitHub', :id, 'bot', 'encrypted', 'cursor')"),
+                    {"id": platform},
+                )
+            connection.commit()
+        finally:
+            command.upgrade(config, "head")
+        assert connection.execute(
+            text(f"SELECT platform, credentials, cursor, webhook_secret FROM {table} ORDER BY platform")
+        ).all() == [("github", "encrypted", "cursor", None), ("github_app", "encrypted", "cursor", None)]

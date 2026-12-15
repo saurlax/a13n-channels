@@ -59,6 +59,7 @@ weixin_accounts = account(
 github_accounts = account(
     "github_accounts",
     *required("platform", "app_id", "credentials", "cursor"),
+    Column("webhook_secret", Text),
     UniqueConstraint("workspace_id", "platform", "app_id"),
 )
 connector_accounts = account(

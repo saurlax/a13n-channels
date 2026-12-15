@@ -7,7 +7,7 @@ from a13n_service.infra.errors import ServiceError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from a13n_channels.channels.github import GitHubBind, GitHubConnection
+from a13n_channels.channels.github import GitHubConnection, GitHubCredentials
 from a13n_channels.routing import Route, Source, select_route, validate_route
 
 CURSOR = "2026-11-19T01:00:00Z"
@@ -27,7 +27,7 @@ def test_github_bind_poll_and_reply(app):
                     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
                 ).decode(),
             }
-        body = GitHubBind(name="GitHub", **credentials)
+        body = GitHubCredentials(**credentials)
         repo = {"id": 1, "full_name": "owner/repo"}
         issue = {
             "id": 2,
@@ -73,10 +73,8 @@ def test_github_bind_poll_and_reply(app):
                 )
             values = {
                 "/user": {"id": 9, "login": "channel"},
-                "/installation/repositories": {"repositories": [repo]},
                 "/users/caller": AUTHOR,
                 "/repos/owner/repo": repo,
-                "/repos/owner/repo/issues": [issue],
                 "/repos/owner/repo/issues/42": issue,
                 "/repos/owner/repo/issues/42/comments": [
                     {"id": 3, "created_at": CURSOR, "user": AUTHOR, "body": "@channel hello"},
@@ -95,10 +93,23 @@ def test_github_bind_poll_and_reply(app):
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(request)) as http:
             connection = GitHubConnection(http, "gh_channel", body)
-            binding = await connection.bind(body)
-            messages = [item async for item in connection.poll(binding, CURSOR, {"owner/repo"})]
-            assert len(messages) == 1
-            message = messages[0]
+            binding = await connection.bind()
+            if app:
+                message = connection.webhook_message(
+                    binding,
+                    "issue_comment",
+                    {
+                        "action": "created",
+                        "repository": repo,
+                        "issue": issue,
+                        "comment": {"id": 3, "created_at": CURSOR, "user": AUTHOR, "body": "@channel hello"},
+                    },
+                )
+                connection = GitHubConnection(http, "gh_channel", binding)
+            else:
+                messages = [item async for item in connection.poll(binding, CURSOR, {"owner/repo"})]
+                assert len(messages) == 1
+                message = messages[0]
             assert (message.kind, message.conversation_id, message.bot_mentioned) == (
                 "pull_request",
                 "owner/repo#42",
