@@ -213,6 +213,14 @@ def test_github_app_webhook(channel_storage, monkeypatch):
                 await post("pull_request", dict(pull, action="review_requested", requested_reviewer={"login": "other"}))
                 == 204
             )
+            assert (
+                await post("pull_request", dict(pull, action="review_requested", requested_team={"slug": "channel"}))
+                == 204
+            )
+            for invalid_body in ([], {}, False, 0):
+                assert await post("issues", dict(payload, issue=dict(issue, body=invalid_body))) == 400
+                review = dict(issue, body=invalid_body, state="approved")
+                assert await post("pull_request_review", dict(pull, action="submitted", review=review)) == 400
             for event, action, fields in [
                 ("issue_comment", "created", {"comment": issue}),
                 ("pull_request", "opened", {}),

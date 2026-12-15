@@ -53,7 +53,7 @@ Choose **GitHub App** for signed webhooks. Each channel binds one installation. 
 
 For both modes, choose **All**, **Issue** or **Pull Request** under **Sources** and enter repositories as `owner/repo` in **Conversation**. Under **Filters → Allowed users**, add the account and comma-separated GitHub usernames. Channels stores activity for repositories on enabled, authorized routes. Delivery requires both a matching repository and an allowed sender. The mentions filter recognizes the bound login or App slug and review requests assigned to the bot.
 
-Issue and pull request descriptions, comments, reviews and inline comments share the parent conversation, such as `owner/repo#42`. Channels ignores bot authors and its own messages. The send tool posts a comment on the original issue or pull request. GitHub App replies use short-lived installation tokens.
+Issue and pull request descriptions, comments, reviews and inline comments share the parent conversation, such as `owner/repo#42`. Draft pull requests enter the conversation when marked ready for review. Empty descriptions use the issue or pull request title. Empty reviews record approvals and requests for changes. Channels skips empty comment-only reviews, bot authors and its own messages. The send tool posts a comment on the original issue or pull request. GitHub App replies use short-lived installation tokens.
 
 ### Outbound connectors
 

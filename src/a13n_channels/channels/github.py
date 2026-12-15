@@ -185,6 +185,8 @@ class GitHubConnection:
             case "pull_request", "opened" | "ready_for_review" | "review_requested":
                 issue = obj = payload["pull_request"]
                 category = action
+                if action == "opened" and issue.get("draft") is True:
+                    return None
                 if action == "review_requested":
                     reviewer = payload.get("requested_reviewer") or {}
                     if reviewer.get("login", "").casefold() != binding.login.casefold():
@@ -209,8 +211,16 @@ class GitHubConnection:
         ):
             raise ValueError("Invalid GitHub event identity.")
         datetime.fromisoformat(obj.get("submitted_at") or obj["created_at"])
-        if not obj.get("body") and category in {"review", "opened", "ready_for_review"}:
-            obj = {**obj, "body": obj["state"] if category == "review" else issue["title"]}
+        body = obj.get("body")
+        if body is not None and not isinstance(body, str):
+            raise TypeError("Invalid GitHub event body.")
+        if body is None or not body.strip():
+            if category == "review" and obj["state"] in {"approved", "changes_requested"}:
+                obj = {**obj, "body": obj["state"]}
+            elif category in {"opened", "ready_for_review"}:
+                obj = {**obj, "body": issue["title"]}
+            else:
+                return None
         for value in (obj["body"], obj["user"]["login"], issue.get("title", "")):
             if not isinstance(value, str) or "\x00" in value:
                 raise ValueError("Invalid GitHub event text.")
