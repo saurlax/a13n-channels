@@ -34,6 +34,7 @@ from a13n_channels.accounts import Accounts
 from a13n_channels.channels.adapter import ChannelError, Connection
 from a13n_channels.channels.github import (
     GITHUB_KINDS,
+    GITHUB_WEBHOOK_EVENTS,
     GitHubBind,
     GitHubConnection,
     GitHubCredentials,
@@ -82,6 +83,7 @@ from a13n_channels.routing import RouteInput
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY, ChannelToolFactory
 
 log = logging.getLogger(__name__)
+GITHUB_WEBHOOK_LIMIT = 2 * 1024 * 1024
 LEGACY_CONVERSATION_KINDS = {
     "qq": QQ_CONVERSATION_KINDS,
     "weixin": (WEIXIN_CONVERSATION_KIND,),
@@ -761,13 +763,19 @@ def definition() -> AppDefinition:
     @webhooks.post("/github-app/{channel_id}", status_code=202, response_class=Response)
     async def github_webhook(channel_id: ChannelId, request: Request) -> Response:
         active = require_channels()
-        signature = request.headers.get("x-hub-signature-256")
-        if not signature:
+        signature = request.headers.get("x-hub-signature-256", "")
+        if not signature.startswith("sha256="):
             return Response(status_code=401)
+        try:
+            length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            return Response(status_code=400)
+        if length > GITHUB_WEBHOOK_LIMIT:
+            return Response(status_code=413, headers={"Connection": "close"})
         raw = bytearray()
         async for chunk in request.stream():
-            if len(raw) + len(chunk) > 2 * 1024 * 1024:
-                return Response(status_code=413)
+            if len(raw) + len(chunk) > GITHUB_WEBHOOK_LIMIT:
+                return Response(status_code=413, headers={"Connection": "close"})
             raw.extend(chunk)
         async with active.store.transaction() as db:
             result = await db.execute(
@@ -800,9 +808,16 @@ def definition() -> AppDefinition:
                 payload = json.loads(raw.decode())
                 if not event or not isinstance(payload, dict):
                     return Response(status_code=400)
-                if "installation" in payload and str(payload["installation"]["id"]) != binding.installation_id:
-                    return Response(status_code=403)
-                if event == "ping":
+                handled = event in GITHUB_WEBHOOK_EVENTS
+                if handled or "installation" in payload:
+                    installation = payload.get("installation")
+                    if (
+                        not isinstance(installation, dict)
+                        or type(installation.get("id")) is not int
+                        or str(installation["id"]) != binding.installation_id
+                    ):
+                        return Response(status_code=403)
+                if not handled:
                     return Response(status_code=204)
                 connection = GitHubConnection(active.http, channel_id, binding)
                 message = connection.webhook_message(binding, event, payload)
@@ -849,6 +864,10 @@ def definition() -> AppDefinition:
         fields = body.model_dump(exclude={"name", "webhook_secret"}, exclude_none=True)
         if previous and platform == "github_app":
             stored = active.store.github_credentials(previous)
+            if (body.app_id is not None and body.app_id != stored.app_id) or (
+                body.installation_id is not None and body.installation_id != stored.installation_id
+            ):
+                raise ServiceError("invalid_argument", "Use a new channel for a different GitHub identity.")
             fields = stored.model_dump(exclude={"login", "identity"}) | fields
         try:
             supplied = GitHubCredentials.model_validate(fields)

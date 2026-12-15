@@ -3,6 +3,7 @@
 from importlib import metadata, resources
 
 from a13n_service.app_definitions import discover_apps
+from a13n_service.app_plugin_runtime import app_webhook_routers
 
 
 def test_entry_point_discovery_and_packaged_frontend():
@@ -10,7 +11,8 @@ def test_entry_point_discovery_and_packaged_frontend():
     discovered = next(item for item in discover_apps() if item.app_id == "saurlax.channels")
     assert discovered.distribution == installed.name
     assert discovered.version == installed.version
-    webhook = discovered.definition.webhook_routers[0].routes[0]
+    (router,) = app_webhook_routers((discovered,))
+    webhook = router.routes[0]
     assert webhook.path == "/api/v1/app-webhooks/saurlax.channels/github-app/{channel_id}"
     assert webhook.methods == {"POST"}
     frontend = discovered.definition.frontend

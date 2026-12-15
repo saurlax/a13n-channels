@@ -10,7 +10,7 @@ The pinned Service runs App startup in both roles and organization sweeps on con
 
 Forward only `POST /api/v1/app-webhooks/saurlax.channels/github-app/{channel_id}` for each configured channel through the HTTPS reverse proxy or tunnel to any control or all-in-one replica. Use the exact path from Console. Keep Console, business APIs and other webhook paths private. Preserve the original request bytes, `X-Hub-Signature-256` and `X-GitHub-Event`. Channels accepts bodies up to 2 MiB, subject to the Service and proxy limits.
 
-The handler verifies the [GitHub signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries), account, workspace, organization policy and supplied installation ID. It returns 202 after committing a new message and any matching delivery, or 204 for a ping, duplicate or ignored event. The delivery sweep schedules Agent runs. Replicas share deduplication through PostgreSQL. GitHub App accounts need no listener lease or session affinity.
+The handler verifies the [GitHub signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries), account, workspace, organization policy and installation ID. Handled events require a matching integer installation ID. Pings and unsupported events may omit the installation object. It returns 202 after committing a new message and any matching delivery, or 204 for a ping, duplicate or ignored event. The delivery sweep schedules Agent runs. Replicas share deduplication through PostgreSQL. GitHub App accounts need no listener lease or session affinity.
 
 ## Listener ownership
 

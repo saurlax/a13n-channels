@@ -52,8 +52,10 @@ def test_github_app_webhook(channel_storage, monkeypatch):
             return {"id": 12, "slug": "channel"}
         if path == "/app/installations/34/access_tokens":
             return {"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"}
-        if path == "/app/installations/35/access_tokens":
-            return {"token": "other-token", "expires_at": "2099-01-01T00:00:00Z"}
+        if path == "/user":
+            return {"login": "classic", "id": 42}
+        if path == "/notifications":
+            return []
         assert await self.token() == "installation-token"
         if path == "/repos/owner/repo":
             return repo
@@ -117,7 +119,12 @@ def test_github_app_webhook(channel_storage, monkeypatch):
             assert await post("ping", {}, "new-secret") == 204
             (updated,) = await store.query("SELECT * FROM @github_accounts")
             assert store.github_credentials(updated).private_key.get_secret_value() == "test-private"
-            assert (await client.patch(edit, headers=headers, json={"installation_id": "35"})).status_code == 400
+            with monkeypatch.context() as patch:
+                bind = AsyncMock(side_effect=AssertionError("Identity changes must be rejected locally"))
+                patch.setattr(GitHubConnection, "bind", bind)
+                for change in ({"installation_id": "35"}, {"app_id": "13"}):
+                    assert (await client.patch(edit, headers=headers, json=change)).status_code == 400
+                bind.assert_not_awaited()
             assert (
                 await client.patch(edit, headers=headers, json={"webhook_secret": "test-secret"})
             ).status_code == 200
@@ -129,9 +136,27 @@ def test_github_app_webhook(channel_storage, monkeypatch):
             assert await post("ping", b"{", None) == 401
             assert await post("ping", b"{", "invalid") == 401
             assert await post("ping", b"{") == 400
-            assert await post("ping", b"x" * (2 * 1024 * 1024 + 1)) == 413
-            assert await post("issues", {"action": "opened"}) == 400
-            assert await post("issues", {"installation": {"id": 99}}) == 403
+
+            async def unread():
+                raise AssertionError("Rejected headers must not consume the body")
+                yield b""
+
+            bad_signature = {"X-Hub-Signature-256": "sha1=invalid"}
+            assert (await client.post(path, content=unread(), headers=bad_signature)).status_code == 401
+            signed = {"X-Hub-Signature-256": "sha256=" + "0" * 64}
+            oversized = await client.post(path, content=unread(), headers={**signed, "Content-Length": "2097153"})
+            assert oversized.status_code == 413 and oversized.headers["Connection"] == "close"
+
+            async def chunks():
+                yield b"x" * (2 * 1024 * 1024)
+                yield b"x"
+
+            oversized = await client.post(path, content=chunks(), headers=signed)
+            assert oversized.status_code == 413 and oversized.headers["Connection"] == "close"
+            assert await post("issues", {"action": "opened", "installation": {"id": 34}}) == 400
+            for event in ("ping", "push", "issues"):
+                for installation in (None, [], {}, {"id": True}, {"id": "34"}, {"id": 34.0}, {"id": 99}):
+                    assert await post(event, {"installation": installation}) == 403
 
             route = RouteInput(
                 name="GitHub",
@@ -158,6 +183,15 @@ def test_github_app_webhook(channel_storage, monkeypatch):
                 "issue": issue,
                 "action": "opened",
             }
+            unbound = {key: value for key, value in payload.items() if key != "installation"}
+            for event in (
+                "issues",
+                "issue_comment",
+                "pull_request",
+                "pull_request_review",
+                "pull_request_review_comment",
+            ):
+                assert await post(event, unbound) == 403
             assert await post("issues", dict(payload, issue=dict(issue, id="bad"))) == 400
             assert sorted(await asyncio.gather(post("issues", payload), post("issues", payload))) == [202, 204]
             assert await post("push", {}) == 204
@@ -192,10 +226,17 @@ def test_github_app_webhook(channel_storage, monkeypatch):
             assert len(jobs) == 7 and sum(job["kind"] == "pull_request" for job in jobs) == 6
             assert all(job["status"] == "wake_queued" and job["conversation_id"] == "owner/repo#42" for job in jobs)
             await check_routed_tools(active, actor, channel, org, workspace, monkeypatch)
-            await store.query("UPDATE @github_accounts SET platform='github' WHERE id=?", channel)
-            assert await post("ping", {}) == 404
-            assert channel in await active._listener_accounts()
-            await store.query("UPDATE @github_accounts SET platform='github_app' WHERE id=?", channel)
+            classic = prefix + "/github/accounts"
+            pat = {"name": "Classic", "token": "ghp_test"}
+            invalid_pat = {**pat, "webhook_secret": "test-secret"}
+            assert (await client.post(classic, headers=headers, json=invalid_pat)).status_code == 400
+            created = await client.post(classic, headers=headers, json=pat)
+            assert created.status_code == 201
+            classic_id = created.json()["id"]
+            assert (await client.patch(f"{classic}/{classic_id}", headers=headers, json=invalid_pat)).status_code == 400
+            assert await post("ping", {}, url=path.replace(channel, classic_id)) == 404
+            assert set(await active._listener_accounts()) == {classic_id}
+            assert set(await active._enabled_accounts()) == {classic_id, channel}
             await store.query("UPDATE workspaces SET archived_at=now() WHERE id=?", workspace)
             assert await post("ping", {}) == 404
             await store.query("UPDATE workspaces SET archived_at=NULL WHERE id=?", workspace)

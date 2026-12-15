@@ -15,6 +15,15 @@ from a13n_channels.messages import ChannelMessage, conversation_title
 
 GITHUB_API = "https://api.github.com"
 GITHUB_KINDS = ("issue", "pull_request")
+GITHUB_WEBHOOK_EVENTS = frozenset(
+    {
+        "issues",
+        "issue_comment",
+        "pull_request",
+        "pull_request_review",
+        "pull_request_review_comment",
+    }
+)
 type GitHubPlatform = Literal["github", "github_app"]
 type RepositoryName = Annotated[str, StringConstraints(max_length=150, pattern=r"^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$")]
 LOGIN_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
@@ -157,14 +166,6 @@ class GitHubConnection:
         )
 
     def webhook_message(self, binding: GitHubBinding, event: str, payload: dict) -> ChannelMessage | None:
-        if event not in {
-            "issues",
-            "issue_comment",
-            "pull_request",
-            "pull_request_review",
-            "pull_request_review_comment",
-        }:
-            return None
         action = payload["action"]
         if not isinstance(action, str):
             raise TypeError("Invalid GitHub action.")
