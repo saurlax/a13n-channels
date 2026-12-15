@@ -1,7 +1,7 @@
 import asyncio
 import hmac
 import json
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -19,7 +19,7 @@ from sqlalchemy import text
 from test_delivery_routes import store_for
 from test_github import AUTHOR, CURSOR
 
-from a13n_channels import app
+from a13n_channels import app, tools
 from a13n_channels.channels.github import GitHubConnection
 from a13n_channels.database import database
 from a13n_channels.routing import RouteInput, Source
@@ -29,7 +29,7 @@ def test_github_app_webhook(channel_storage, monkeypatch):
     org, workspace = "org_1123456789abcdef0123", "ws_1123456789abcdef0123"
     store = store_for(channel_storage)
     definition = app.definition()
-    actor = Principal("owner", "user", (Grant(org, None, frozenset({"read", "write"})),))
+    actor = Principal("owner", "user", (Grant(org, None, frozenset({"read", "write", "run"})),))
     runtime = SimpleNamespace(
         storage=channel_storage,
         keys=store.keys,
@@ -96,7 +96,8 @@ def test_github_app_webhook(channel_storage, monkeypatch):
             channel = response.json()["id"]
             path = f"/api/v1/app-webhooks/saurlax.channels/github-app/{channel}"
             edit = accounts + "/" + channel
-            assert channel not in await active._enabled_accounts()
+            assert channel in await active._enabled_accounts()
+            assert channel not in await active._listener_accounts()
             (original,) = await store.query("SELECT * FROM @github_accounts")
             assert "test-secret" not in original["webhook_secret"] and "test-private" not in original["credentials"]
             await store.query("UPDATE @github_accounts SET webhook_secret = NULL")
@@ -173,7 +174,6 @@ def test_github_app_webhook(channel_storage, monkeypatch):
             await post("issues", dict(payload, issue=dict(issue, id=4, user=dict(AUTHOR, login="unknown"))))
             await post("issues", dict(payload, issue=dict(issue, id=5, body="no mention")))
             assert len(await store.query("SELECT * FROM @channel_deliveries")) == 1
-            assert await active.send_reply(account, "1:opened:2", "reply") == "123"
             pull = dict(payload, pull_request=dict(issue, id=6), issue=dict(issue, pull_request={}))
             assert (
                 await post("pull_request", dict(pull, action="review_requested", requested_reviewer={"login": "other"}))
@@ -191,9 +191,10 @@ def test_github_app_webhook(channel_storage, monkeypatch):
             jobs = await store.query("SELECT * FROM @channel_deliveries")
             assert len(jobs) == 7 and sum(job["kind"] == "pull_request" for job in jobs) == 6
             assert all(job["status"] == "wake_queued" and job["conversation_id"] == "owner/repo#42" for job in jobs)
+            await check_routed_tools(active, actor, channel, org, workspace, monkeypatch)
             await store.query("UPDATE @github_accounts SET platform='github' WHERE id=?", channel)
             assert await post("ping", {}) == 404
-            assert channel in await active._enabled_accounts()
+            assert channel in await active._listener_accounts()
             await store.query("UPDATE @github_accounts SET platform='github_app' WHERE id=?", channel)
             await store.query("UPDATE workspaces SET archived_at=now() WHERE id=?", workspace)
             assert await post("ping", {}) == 404
@@ -203,6 +204,52 @@ def test_github_app_webhook(channel_storage, monkeypatch):
         await channel_storage.close()
 
     asyncio.run(exercise())
+
+
+async def check_routed_tools(active, actor, channel, org, workspace, monkeypatch):
+    # Simulate Service assigning the wake-approved issue to the target Run.
+    await active.store.query(
+        """UPDATE @channel_deliveries SET status='submitted', tool_key='channels-issue'
+           WHERE channel_id=? AND message_id='1:opened:2'""",
+        channel,
+    )
+    run = SimpleNamespace(
+        id="run",
+        status="running",
+        current_attempt_id="attempt",
+        trigger="input",
+        source_entry_id="entry",
+        workspace_id=workspace,
+        principal_id="owner",
+        agent_id="agent",
+        authority={
+            "principal_id": "owner",
+            "organization_id": org,
+            "workspace_id": workspace,
+            "verbs": ["read", "run"],
+        },
+    )
+
+    @asynccontextmanager
+    async def run_session(_storage):
+        yield SimpleNamespace(get=AsyncMock(return_value=run), scalars=AsyncMock(return_value=["channels-issue"]))
+
+    instance = SimpleNamespace(
+        identity=SimpleNamespace(issuer="a13n-service", subject="owner"),
+        agent_instance_id="run",
+        host_refs={"run_id": "run", "attempt_id": "attempt"},
+    )
+    ctx = SimpleNamespace(tool_call_id="reply", deps=SimpleNamespace(instance=instance))
+    plugin = tools.ChannelTools("channels", active.host.plugins.require(app.DELIVERY_FACTORY_KEY))
+    with monkeypatch.context() as patch:
+        patch.setattr(tools, "short_session", run_session)
+        patch.setattr(active.deliveries, "actor", AsyncMock(return_value=actor))
+        _, account, job = await plugin.source(ctx)
+        assert account["id"] == channel and account["platform"] == "github_app"
+        assert job["message_id"] == "1:opened:2"
+        assert job["message_id"] in {item["id"] for item in await plugin.channel_list_messages(ctx)}
+        assert (await plugin.channel_get_message(ctx))["id"] == job["message_id"]
+        assert await plugin.channel_send_message(ctx, "reply") == {"status": "sent", "message_id": "123"}
 
 
 def test_github_webhook_upgrade_preserves_accounts(channels_database_url, channel_storage):

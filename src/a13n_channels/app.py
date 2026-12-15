@@ -147,7 +147,7 @@ class ChannelsRuntime:
 
     async def _enabled_accounts(self) -> dict[str, Record]:
         rows = await self.store.query("""
-            SELECT * FROM @channel_accounts WHERE generation IS NOT NULL AND platform <> 'github_app'
+            SELECT * FROM @channel_accounts WHERE generation IS NOT NULL
         """)
         if not rows:
             return {}
@@ -163,6 +163,10 @@ class ChannelsRuntime:
                 if APP_ID in policy(settings).enabled
             }
         return {row["id"]: row for row in rows if (row["workspace_id"], row["organization_id"]) in scopes}
+
+    async def _listener_accounts(self) -> dict[str, Record]:
+        accounts = await self._enabled_accounts()
+        return {key: row for key, row in accounts.items() if row["platform"] != "github_app"}
 
     def start_listener_supervisor(self) -> None:
         # Only the Service organization sweep calls this, on control and all processes.
@@ -188,7 +192,7 @@ class ChannelsRuntime:
             while True:
                 self.changed.clear()
                 try:
-                    desired = await self._enabled_accounts()
+                    desired = await self._listener_accounts()
                     mqtt_workspaces = {row["workspace_id"] for row in desired.values() if row["platform"] == "mqtt"}
                     subscriptions = await self.store.mqtt_subscriptions(mqtt_workspaces) if mqtt_workspaces else {}
                     for channel_id, member in list(self.members.items()):
