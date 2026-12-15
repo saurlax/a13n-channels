@@ -1,7 +1,7 @@
 [project]
 name = "a13n-channels"
 dynamic = ["version"]
-description = "Channels"
+description = "Multi-platform messaging and event-source App Plugin for a13n Service to connect IM bots, route conversations to Agents, and browse chat history"
 readme = "README.md"
 license-files = ["frontend/src/icons/NOTICE.md"]
 requires-python = ">=3.13"
