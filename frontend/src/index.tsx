@@ -272,8 +272,10 @@ function WebhookPath({ id, text }: { id: string; text: typeof english }) {
     <label>{text.webhookPath}
       <Textarea readOnly rows={2} value={path} onFocus={event => event.currentTarget.select()} />
     </label>
-    <Button type="button" variant="outline" onClick={copy}>{text.copyPath}</Button>
-    <span role="status">{feedback}</span>
+    <div className="a13n-channel-webhook-actions">
+      <Button type="button" variant="outline" onClick={copy}>{text.copyPath}</Button>
+      <span role="status">{feedback}</span>
+    </div>
   </div>;
 }
 
@@ -477,11 +479,11 @@ function AccountDialog({ action, text, dismiss, editChannel, requestDelete, qqSc
             <label>{text.githubToken}<Input name="token" type="password" required autoComplete="new-password" /></label>
           ) : <>
             {account && <WebhookPath id={account.id} text={text} />}
-            <label>App ID<Input name="app_id" required pattern="[0-9]+" readOnly={editing}
+            <label>App ID<Input name="app_id" required pattern="[1-9][0-9]{0,19}" readOnly={editing}
               defaultValue={account?.account_id?.split(":")[0]} /></label>
-            <label>Installation ID<Input name="installation_id" required pattern="[0-9]+" readOnly={editing}
+            <label>Installation ID<Input name="installation_id" required pattern="[1-9][0-9]{0,19}" readOnly={editing}
               defaultValue={account?.account_id?.split(":")[1]} /></label>
-            <label>{text.privateKey}<Textarea name="private_key" required={add} rows={3}
+            <label>{text.privateKey}<Textarea name="private_key" maxLength={16384} required={add} rows={3}
               autoComplete="off" placeholder={editing ? text.keepCurrent : undefined} /></label>
             <label>{text.webhookSecret}<Input name="webhook_secret" type="password" maxLength={1024}
               required={add || account?.state === "webhook_required"} autoComplete="new-password"
@@ -754,7 +756,7 @@ function Channels({ nav }: { nav: React.ReactNode }) {
           </table>
         </div>
       )}
-      {editable && action && <AccountDialog key={action.kind}
+      {editable && action && <AccountDialog key={action.kind === "edit" ? action.account.id : "add"}
         action={action.kind === "edit" ? { ...action, account: withCurrentName(action.account) } : action} text={text}
         dismiss={() => setAction(null)} editChannel={editChannel} requestDelete={setDeleting}
         qqScanAvailable={qq_scan_available} connectors={connectors} />}

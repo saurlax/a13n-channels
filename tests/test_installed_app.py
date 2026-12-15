@@ -24,4 +24,5 @@ def test_entry_point_discovery_and_packaged_frontend():
     assert "/conversations/messages?" in script and "Load earlier messages" in script
     assert "webhook_secret" in script and "Webhook configured" in script
     assert "/api/v1/app-webhooks/saurlax.channels/github-app/" in script
-    assert ".a13n-chat-bubble" in root.joinpath("index.css").read_text(encoding="utf-8")
+    css = root.joinpath("index.css").read_text(encoding="utf-8")
+    assert ".a13n-chat-bubble" in css and ".a13n-channel-webhook-actions" in css
