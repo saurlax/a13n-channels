@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 from a13n_service.distribution import OSS
@@ -11,11 +12,26 @@ from a13n_service.settings import Database
 from pydantic import SecretStr
 from sqlalchemy import text
 
+from a13n_channels import delivery
 from a13n_channels.database import database
 
 if sys.platform == "win32":
     # psycopg async connections require a selector loop on Windows.
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
+@pytest.fixture
+def published_agent(monkeypatch):
+    async def agent(_storage, _actor, _workspace, agent_id):
+        return SimpleNamespace(
+            id=agent_id, default_revision_id="apr_012345678901234567890123456789ab", archived_at=None
+        )
+
+    async def revision(_storage, _actor, _workspace, _agent_id, revision_id):
+        return SimpleNamespace(id=revision_id, config=SimpleNamespace(model="model", plugins=[]))
+
+    monkeypatch.setattr(delivery.agents, "get_agent", agent)
+    monkeypatch.setattr(delivery.agents, "get_revision", revision)
 
 
 @pytest.fixture(scope="session")

@@ -741,6 +741,8 @@ def test_unified_migration_refuses_unrecoverable_outgoing_history(
             }
 
         before = snapshot()
+        version_sql = text(f"SELECT version_num FROM {database.version_table}")
+        before_revision = connection.scalar(version_sql)
         if source == "delayed-acknowledgment":
             timeline = sorted(before["channel_messages"], key=lambda row: row.sequence)
             assert [(row.external_message_id, row.sent_at) for row in timeline] == [
@@ -755,7 +757,7 @@ def test_unified_migration_refuses_unrecoverable_outgoing_history(
             command.downgrade(config, "b87158095592")
         connection.rollback()
         assert snapshot() == before
-        assert connection.scalar(text(f"SELECT version_num FROM {database.version_table}")) == "381fb7d2046c"
+        assert connection.scalar(version_sql) == before_revision
         for platform in LEGACY_PLATFORMS:
             assert (
                 connection.scalar(text("SELECT to_regclass(:name)"), {"name": database.name(f"{platform}_messages")})

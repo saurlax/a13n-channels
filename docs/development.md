@@ -17,6 +17,23 @@ See the [README](../README.md#build-and-install) for prerequisites and installat
 
 Persistence tests use a disposable PostgreSQL database and the packaged App migrations. Set `A13N_DATABASE__URL` to a local PostgreSQL URL with permission to create databases. The default is `postgresql+psycopg:///postgres`.
 
+## Build a deployment image
+
+Run `make build` from the revision you want to deploy. Use the resulting wheel and the pinned Service 1.2.0 image to build an image for all Service roles. Copy the chosen wheel to an isolated image build context as its original filename and add this Dockerfile beside it.
+
+```dockerfile
+FROM ghcr.io/converge-ai-labs/a13n-service:1.2.0
+USER root
+COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
+COPY a13n_channels-*.whl /tmp/channels/
+RUN printf 'a13n-service==1.2.0\n' > /tmp/channels/constraints.txt \
+    && uv pip install --python /app/.venv/bin/python --constraint /tmp/channels/constraints.txt /tmp/channels/*.whl \
+    && rm -r /tmp/channels
+USER app
+```
+
+Build with `docker build -t a13n-service-channels:<revision> .` and follow the [distributed upgrade steps](distributed-deployment.md) for the App schema and role rollout.
+
 ## Develop the Console frontend
 
 For live frontend development, install this project editable into the prepared host environment with `uv pip install --python /path/to/host/.venv/bin/python -e .`, run `make dev` here, and reload the App page after each build. `make dev` emits the real host-mounted bundle; it does not run a separate React application. Restart Service after Python changes, installation or upgrades. Service versions its frontend URLs by the installed Python distribution version. The Makefile installs the wheel produced by the current build even when older artifacts remain in `dist/`.

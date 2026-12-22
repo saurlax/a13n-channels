@@ -1,6 +1,6 @@
 import { React, Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@a13n/console";
 
-type Option<T extends string> = { value: T; label: string; icon?: React.ReactNode };
+type Option<T extends string> = { value: T; label: string; icon?: React.ReactNode; disabled?: boolean };
 
 export function ChannelSelect<T extends string>({
   id, label, value, options, onChange, disabled, placeholder, required, container,
@@ -24,7 +24,7 @@ export function ChannelSelect<T extends string>({
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectPopup portalProps={container ? { container } : undefined}>
-        {options.map(option => <SelectItem key={option.value} value={option.value} label={option.label}>
+        {options.map(option => <SelectItem key={option.value} value={option.value} label={option.label} disabled={option.disabled}>
           <span className="a13n-channel-icon-label">{option.icon}{option.label}</span>
         </SelectItem>)}
       </SelectPopup>

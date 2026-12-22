@@ -4,7 +4,7 @@ Status — Implemented for Service control and worker roles.
 
 Channels supports one or more Service control processes and one or more workers sharing the Service PostgreSQL database. An all-in-one Service process uses the same App code and configuration. Control processes own channel listeners and delivery scheduling. Workers execute Agents and can read channel history and send replies without opening listeners.
 
-The pinned Service runs App startup in both roles and organization sweeps on control and all-in-one processes. Earlier Channels releases started listeners and recovered interrupted sends during every App startup. Control sweeps now start listeners, and send recovery follows each recorded attempt's deadline. [Service App deployment contract](https://github.com/converge-ai-labs/agent-foundation/blob/a4cbe3e46278dc17492924279fc11bf09ef9f947/docs/a13n-service/app-plugins.md#deploy-app-plugins) · [Channels startup](../src/a13n_channels/app.py) · [Delivery](../src/a13n_channels/delivery.py)
+Service 1.2.0 runs App startup in both roles and organization sweeps on control and all-in-one processes. Earlier Channels releases started listeners and recovered interrupted sends during every App startup. Control sweeps now start listeners, and send recovery follows each recorded attempt's deadline. [Service App deployment contract](https://github.com/converge-ai-labs/agent-foundation/blob/388064a09b55124160143e6cf57dac1d74dfb4f2/docs/a13n-service/app-plugins.md#deploy-app-plugins) · [Channels startup](../src/a13n_channels/app.py) · [Delivery](../src/a13n_channels/delivery.py)
 
 ## GitHub App ingress
 
@@ -34,4 +34,4 @@ The PostgreSQL regression suite covers lease contention, expired ownership, and 
 
 Validate a real WeCom account against the split topology separately from CI.
 
-Apply App schema changes through Service PostgreSQL migrations before rollout. Drain the previous Channels version before starting replicas with lease ownership, since older listeners can still open a connection without a lease. Preserve existing accounts, message history and send receipts.
+Build one [Service image with the Channels wheel](development.md#build-a-deployment-image) for every role. Drain the previous Channels processes, apply the App schema changes through Service migrations, and start the new control and worker processes with the same image. Existing accounts, message history, send receipts and legacy route authority are preserved.

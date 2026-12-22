@@ -65,7 +65,7 @@ flowchart LR
 
 ## Build and install
 
-Use Python 3.13, uv, Git, Make, Node.js 24, and pnpm 10.30.3 on Linux or macOS. Prepare a [Service environment](https://github.com/converge-ai-labs/agent-foundation/blob/a4cbe3e46278dc17492924279fc11bf09ef9f947/dev/service/README.md) at the commit pinned in [`.service-ref`](.service-ref).
+Use Python 3.13, uv, Git, Make, Node.js 24, and pnpm 10.30.3 on Linux or macOS. Prepare [Service 1.2.0](https://github.com/converge-ai-labs/agent-foundation/releases/tag/release/a13n-service-v1.2.0) at the commit pinned in [`.service-ref`](.service-ref).
 
 ```bash
 make setup
@@ -79,7 +79,7 @@ make install HOST_PYTHON=/absolute/path/to/service/.venv/bin/python
 
 1. [Configure Channels and restart Service](docs/channels.md#configure-service).
 2. In Console, enable **Channels** under **Settings → Organization → App plugins**, then [connect an account](docs/channels.md#connect-a-channel) in **Apps → Channels**.
-3. Under **Delivery routes**, select a published Agent and a message source. Enable the route and send a test message.
+3. Under **Delivery routes**, select a published Agent, message sources, and [execution identities](docs/channels.md#execution-identities). Enable the route and send a test message.
 4. Under **Messages**, open the conversation to see incoming messages and replies confirmed by the platform.
 
 [GitHub App installations](docs/channels.md#github-and-github-app) receive signed events at `POST /api/v1/app-webhooks/saurlax.channels/github-app/{channel_id}`. After upgrading, set a webhook secret on each existing installation and configure the callback in GitHub. Classic GitHub accounts continue polling notifications.

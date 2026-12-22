@@ -1,11 +1,13 @@
 """Workspace source rules and the durable queue for matched incoming messages."""
 
 import json
+from collections.abc import Mapping
 from hashlib import sha256
 from itertools import combinations
 from typing import Annotated, Literal
 
 from a13n_service.infra.errors import ServiceError
+from a13n_service.tenancy.authorize import Verb
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from a13n_channels.channels.github import GITHUB_KINDS, RepositoryName
@@ -14,6 +16,7 @@ from a13n_channels.database import QuerySession
 from a13n_channels.messages import ChannelMessage
 
 type Choice = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+type PrincipalId = Annotated[str, StringConstraints(min_length=1, max_length=72)]
 type ThreadPolicy = Literal["conversation", "sender", "fixed", "message"]
 type Kind = Literal["private", "group", "guild", "guild_dm", "channel", "thread", "issue", "pull_request", "topic", "*"]
 
@@ -67,6 +70,18 @@ class Source(BaseModel, frozen=True):
         )
 
 
+class SenderIdentities(BaseModel, extra="forbid"):
+    default_principal_id: PrincipalId | None = None
+    senders: dict[Choice, Annotated[dict[Choice, PrincipalId], Field(min_length=1, max_length=100)]] = Field(
+        default_factory=dict, max_length=100
+    )
+
+    @property
+    def principals(self) -> set[str]:
+        ids = {principal for users in self.senders.values() for principal in users.values()}
+        return ids | {self.default_principal_id} if self.default_principal_id else ids
+
+
 class RouteInput(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
     agent_id: Choice
@@ -81,11 +96,19 @@ class RouteInput(BaseModel):
     allowed_users: dict[Choice, Annotated[list[Choice], Field(min_length=1, max_length=100)]] = Field(
         default_factory=dict, max_length=100
     )
+    sender_identities: SenderIdentities | None = None
+
+    def sender_ids(self, channel_id: str) -> dict[str, str] | list[str] | None:
+        if self.sender_identities is not None:
+            return self.sender_identities.senders.get(channel_id)
+        return self.allowed_users.get(channel_id)
 
     def matches_sender(self, source: Source, channel_id: str, kind: str, sender_id: str | None) -> bool:
-        users = self.allowed_users.get(channel_id)
+        users = self.sender_ids(channel_id)
         if kind in GITHUB_KINDS:
             return bool(source.repository and users and (sender_id or "").lower() in {user.lower() for user in users})
+        if self.sender_identities is not None:
+            return self.sender_identities.default_principal_id is not None or bool(users and sender_id in users)
         return users is None or sender_id in users
 
     @model_validator(mode="after")
@@ -96,6 +119,13 @@ class RouteInput(BaseModel):
             raise ValueError("Enter a valid MQTT reply topic.")
         if self.wake_agent_id == self.agent_id:
             raise ValueError("Choose a different wake Agent from the target Agent.")
+        if self.sender_identities is not None:
+            if self.allowed_users or not self.sender_identities.principals:
+                raise ValueError("Choose at least one execution identity and remove the legacy allowlist.")
+            if self.fixed_thread_id:
+                raise ValueError(
+                    "Execution identities require a thread managed by the route. Clear the fixed Thread ID."
+                )
         return self
 
 
@@ -104,6 +134,27 @@ class Route(RouteInput):
     binding_id: str
     principal_id: str | None
     context_generation: int = Field(default=0, exclude=True)
+    execution_verbs: dict[str, frozenset[Verb]] = Field(default_factory=dict)
+
+    def execution_principal(self, channel_id: str, kind: str, sender_id: str | None) -> str | None:
+        if self.sender_identities is None:
+            return self.principal_id
+        users = self.sender_identities.senders.get(channel_id, {})
+        if kind in GITHUB_KINDS:
+            return next(
+                (principal for user, principal in users.items() if user.lower() == (sender_id or "").lower()), None
+            )
+        return users.get(sender_id or "", self.sender_identities.default_principal_id)
+
+    def delivery_principal(self, delivery: Mapping, sender_id: str | None) -> str | None:
+        if not self.enabled or self.binding_id != delivery["binding_id"]:
+            return None
+        principal = self.execution_principal(delivery["channel_id"], delivery["kind"], sender_id)
+        if self.sender_identities is not None and (
+            principal != delivery.get("execution_principal_id") or principal not in self.execution_verbs
+        ):
+            return None
+        return principal
 
 
 async def github_channel_ids(db: QuerySession, workspace_id: str) -> set[str]:
@@ -163,16 +214,34 @@ def select_route(
 
 
 def validate_route(route: RouteInput, routes: list[Route], route_id: str, github_channels: set[str]) -> None:
+    def sender_scope(rule: RouteInput, channel: str) -> set[str] | None:
+        users = rule.sender_ids(channel)
+        if rule.sender_identities is not None:
+            return None if rule.sender_identities.default_principal_id else set(users or ())
+        return None if users is None else set(users)
+
     def overlaps(left: Source, right: Source, other: RouteInput) -> bool:
         if left.address != right.address:
             return False
         channel = left.channel_id
-        left_users, right_users = route.allowed_users.get(channel), other.allowed_users.get(channel)
+        left_users, right_users = route.sender_ids(channel), other.sender_ids(channel)
         if channel in github_channels or left.kind in GITHUB_KINDS:
             return left.repository is None or bool(
                 {user.lower() for user in left_users or []} & {user.lower() for user in right_users or []}
             )
-        return left_users is None or right_users is None or bool(set(left_users).intersection(right_users))
+        channels = {channel}
+        if channel == "*":
+            for rule in (route, other):
+                channels.update(rule.sender_identities.senders if rule.sender_identities else rule.allowed_users)
+        for account in channels:
+            if account in github_channels:
+                continue  # A wildcard source cannot match GitHub events.
+            first, second = sender_scope(route, account), sender_scope(other, account)
+            if first == set() or second == set():
+                continue
+            if first is None or second is None or first & second:
+                return True
+        return False
 
     if any(overlaps(left, right, route) for left, right in combinations(route.sources, 2)):
         raise ServiceError("conflict", "Remove overlapping sources.")
@@ -195,7 +264,10 @@ async def enqueue(db: QuerySession, workspace_id: str, account_id: str, message:
         bot_mentioned=message.bot_mentioned,
         sender_id=message.sender_id,
     )
-    if route is None or not route.enabled or not route.principal_id:
+    if route is None or not route.enabled:
+        return
+    principal = route.execution_principal(message.channel_id, message.kind, message.sender_id)
+    if principal is None or (route.sender_identities is not None and principal not in route.execution_verbs):
         return
     key = sha256(json.dumps([workspace_id, message.channel_id, account_id, message.id]).encode()).hexdigest()
     match route.thread_policy:
@@ -207,11 +279,14 @@ async def enqueue(db: QuerySession, workspace_id: str, account_id: str, message:
             scope = ("thread", route.fixed_thread_id) if route.fixed_thread_id else ("route", route.binding_id)
         case "message":
             scope = ("message", key)
+    execution_principal = principal if route.sender_identities is not None else None
+    if execution_principal:
+        scope = (*scope, execution_principal)
     await db.execute(
         """INSERT INTO @channel_deliveries
            (id, workspace_id, route_id, binding_id, agent_id, channel_id, account_id, kind, conversation_id,
-            message_id, destination, status, mqtt_reply_topic)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING""",
+            message_id, destination, status, mqtt_reply_topic, execution_principal_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING""",
         (
             key,
             workspace_id,
@@ -226,5 +301,6 @@ async def enqueue(db: QuerySession, workspace_id: str, account_id: str, message:
             json.dumps(scope, ensure_ascii=False, separators=(",", ":")),
             "wake_queued" if route.wake_agent_id else "queued",
             route.mqtt_reply_topic if message.kind == "topic" else None,
+            execution_principal,
         ),
     )

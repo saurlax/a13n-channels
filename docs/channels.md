@@ -51,7 +51,7 @@ Choose **GitHub App** for signed webhooks. Each channel binds one installation. 
 
 **Upgrading an installation** preserves its account, routes and history. Repository polling stops at upgrade. Open any account marked **Webhook secret required**, set the secret and complete steps 3–4. **Webhook configured** means Channels has a secret. Verify connectivity in GitHub. To rotate a secret or key, enter its replacement and leave the other field blank. Update the webhook secret in GitHub at the same time.
 
-For both modes, choose **All**, **Issue** or **Pull Request** under **Sources** and enter repositories as `owner/repo` in **Conversation**. Under **Filters → Allowed users**, add the account and comma-separated GitHub usernames. Channels stores activity for repositories on enabled, authorized routes. Delivery requires both a matching repository and an allowed sender. The mentions filter recognizes the bound login or App slug and review requests assigned to the bot.
+For both modes, choose **All**, **Issue** or **Pull Request** under **Sources** and enter repositories as `owner/repo` in **Conversation**. Under **Execution identities**, add a sender mapping for the account using GitHub usernames. Channels stores activity for repositories on enabled, authorized routes. Delivery requires a matching repository and an explicit username match, ignoring case. The mentions filter recognizes the bound login or App slug and review requests assigned to the bot.
 
 Issue and pull request descriptions, comments, reviews and inline comments share the parent conversation, such as `owner/repo#42`. Draft pull requests enter the conversation when marked ready for review. Empty descriptions use the issue or pull request title. Empty reviews record approvals and requests for changes. Channels skips empty comment-only reviews, bot authors and its own messages. The send tool posts a comment on the original issue or pull request. GitHub App replies use short-lived installation tokens.
 
@@ -79,7 +79,7 @@ Existing MQTT accounts keep their previous subscription filter and default reply
 
 1. Connect a channel account in **Apps → Channels**.
 2. Open **Delivery routes → Add route** and choose a published Agent and its message sources.
-3. Configure filters, then save with **Enable route** selected.
+3. Configure filters and execution identities, then save with **Enable route** selected.
 
 New matching messages trigger the target Agent. Channels loads the conversation tools automatically for each routed run. This workflow requires no changes in the Agent editor.
 
@@ -91,22 +91,28 @@ Choose a different published **Wake Agent** to decide whether a qualifying messa
 
 Matching sources are ranked by exact conversation ID, repository, specific account, then specific conversation type. Saving equally specific overlaps is rejected. A paused matching rule prevents fallback to a more general rule. Messages with no enabled matching rule stay in channel storage. Creating or enabling a route does not replay them.
 
-Saving authorizes the route to submit inputs under the saving user's identity. The plugin loads that person's current workspace grants for each delivery and uses only the read and run verbs. Losing either grant pauses delivery. Saving as a different user starts fresh Threads. Routes created by the previous HTTP-based implementation require one save to authorize in-process delivery. Remove its delivery URL and Runner key settings when upgrading.
+### Execution identities
 
-Each matched message is submitted as one user input. New messages for the same delivery binding steer a compatible active Run. The host delivers immediately when supported and otherwise incorporates the message at a safe boundary. An idle Thread starts a Run. The per-message Thread policy always starts a fresh Run. The route selects one of four Thread policies:
+Choose **All senders** to set an execution identity for matching messages across every selected account. To route two QQ accounts under your own identity, add both accounts under **Sources** and choose your identity under **All senders**. Add account-specific sender IDs to override the default. Choose **Require a sender mapping** to accept only listed senders. GitHub always requires a repository source and a named sender mapping.
+
+The identity picker lists workspace members, including users with organization grants, and local service accounts. In a login session, an editor can select a principal with `read` and `run` whose effective workspace verbs are a subset of the editor's. The picker disables unavailable identities. Saving authorizes the selected identities for matching messages and records their current verbs as the maximum. Each wake or target submission intersects that maximum with the principal's live grants. Service applies workspace confinement and the Agent's normal tool and approval policies. A later grant increase takes effect for the route after an eligible editor saves it again.
+
+Existing routes retain their sender allowlists, execution principal and `read`/`run` ceiling. Use **Configure execution identities** to upgrade a route explicitly. A mapping or permission ceiling change invalidates the previous binding, stops its pending channel deliveries and starts fresh managed Threads. Already accepted Service runs keep their original authority.
+
+Each matched message is submitted as one user input. Explicit mappings queue a new Run under the selected identity and reuse Thread history according to the route policy. Legacy routes can steer a compatible active Run. The route selects one of four Thread policies.
 
 | Policy | Thread scope |
 | --- | --- |
-| Reuse by conversation (default) | One Thread per channel account and conversation. |
-| Reuse by sender | One Thread per sender within each channel account and conversation. |
-| Reuse one Thread | All sources share an existing Thread in the workspace, or a Thread created on first delivery when the ID is empty. |
+| Reuse by conversation (default) | One Thread per execution identity, channel account and conversation. |
+| Reuse by sender | One Thread per execution identity and sender within each channel account and conversation. |
+| Reuse one Thread | One managed Thread per execution identity across sources. Legacy routes can target a specific existing Thread. |
 | New Thread for each message | A separate Session and Thread for every message. |
 
 **Context retention (seconds)** defaults to 3600 for new and existing routes. For Threads created by Channels, the next qualifying message starts a fresh Session once the Thread and its child work have been idle for the configured time. Earlier Sessions remain available in Console. Per-message routes always start fresh, and fixed routes with an explicit Thread ID continue targeting that Thread.
 
 In a route's editor, select **Reset conversations** and confirm to clear that route's Thread bindings and explicit fixed Thread ID immediately. Subsequent deliveries start fresh Threads according to the route's Thread policy. Active Runs and submissions already prepared for retry finish against their original Threads. Earlier Sessions remain available in Console.
 
-A new target Agent or saving user resets the route's managed Thread bindings. An explicit fixed Thread ID continues to target that Thread. Changing the Thread destination requires pending deliveries to settle.
+A new target Agent resets the route's managed Thread bindings. Changing the Thread destination requires pending deliveries to settle. For a legacy route, assigning a new authorizing user starts fresh managed Threads. An existing fixed Thread ID continues to target that Thread until it is cleared or the route adopts execution identities.
 
 The plugin submits directly through the host Service and uses the same idempotency key when retrying an uncertain submission.
 

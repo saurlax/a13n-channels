@@ -143,6 +143,7 @@ deliveries = table(
     Column("error", Text),
     *required("destination"),
     *(Column(name, Text) for name in ("mqtt_reply_topic", "tool_key", "tool_request")),
+    Column("execution_principal_id", Text),
     Column("sequence", BigInteger, Identity(), nullable=False),
 )
 sends = table(

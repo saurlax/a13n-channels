@@ -25,7 +25,7 @@ from a13n_service.runs.runtime import Runtime
 from a13n_service.runs.schemas import Failure, Message, NewThread
 from a13n_service.runs.tables import InboxEntryRow, RunRow, ThreadRow
 from a13n_service.tenancy.access import principal_for
-from a13n_service.tenancy.authorize import Principal, WorkspaceScope, allowed_verbs, authorize
+from a13n_service.tenancy.authorize import Grant, Principal, Verb, WorkspaceScope, allowed_verbs, authorize
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -82,16 +82,16 @@ class Deliveries:
         self.send_reply = send_reply
         self.replies = Replies(store, runtime)
 
-    async def actor(self, principal_id: str, account: Record) -> Principal:
+    async def actor(self, principal_id: str, account: Record, *, ceiling: frozenset[Verb] | None = None) -> Principal:
         scope = WorkspaceScope(account["organization_id"], account["workspace_id"])
         async with short_session(self.runtime.storage) as session:
             actor = await principal_for(session, self.runtime.access, principal_id, confinement=scope)
+        # Legacy routes retain their read/run ceiling. Mapped routes retain the approved workspace verbs.
+        verbs = allowed_verbs(actor, scope) & (ceiling if ceiling is not None else {"read", "run"})
+        actor = replace(actor, grants=(Grant(scope.organization_id, scope.workspace_id, verbs),))
         authorize(actor, scope, "run")
         authorize(actor, scope, "read")
-        # Channel work uses the route editor’s workspace read and run grants.
-        return replace(
-            actor, grants=tuple(replace(grant, verbs=grant.verbs & {"read", "run"}) for grant in actor.grants)
-        )
+        return actor
 
     async def sweep(self, organization_id: str) -> None:
         token = token_hex(16)
@@ -213,11 +213,23 @@ class Deliveries:
             bot_mentioned=message.bot_mentioned,
             sender_id=message.sender_id,
         )
-        if route is None or not route.enabled or not route.principal_id or route.binding_id != job["binding_id"]:
+        principal = route.delivery_principal(job, message.sender_id) if route else None
+        if route is None or principal is None:
             await self.finish(job, "stopped")
             return
         try:
-            actor = await self.actor(route.principal_id, account)
+            actor = await self.actor(principal, account, ceiling=route.execution_verbs.get(principal))
+            recheck = job.get("execution_principal_id") and (
+                job["status"] == "wake_queued" or (job["status"] == "queued" and job["tool_key"] is not None)
+            )
+            # Fresh target requests already check the job state when freezing their request.
+            if recheck and not await self.store.query(
+                "SELECT id FROM @channel_deliveries WHERE id = ? AND status = ? AND binding_id = ?",
+                job["id"],
+                job["status"],
+                job["binding_id"],
+            ):
+                return
             match job["status"]:
                 case "wake_queued":
                     await self.submit_wake(job, actor, route, message)
@@ -316,6 +328,8 @@ class Deliveries:
         if route.thread_policy in {"conversation", "sender"}:
             conversation = job["conversation_id"] if route.thread_policy == "conversation" else job["destination"]
             scope = (job["binding_id"], job["channel_id"], job["account_id"], job["kind"], conversation)
+        if scope is not None and job.get("execution_principal_id"):
+            scope = (*scope[:4], job["destination"])
         key = job["tool_key"]
         generation = route.context_generation
         if key is not None:
@@ -342,7 +356,8 @@ class Deliveries:
             content = [{"type": "text", "text": text[:65536]}]
             body = {
                 "agent_id": job["agent_id"],
-                "delivery": "steer",
+                # Service steering inherits the running execution's authority.
+                "delivery": "next_run" if job.get("execution_principal_id") else "steer",
                 "payload": {"content": content},
             }
             if scope is not None:
@@ -480,7 +495,11 @@ class Deliveries:
         scope = WorkspaceScope(account["organization_id"], job["workspace_id"])
         try:
             async with short_session(self.runtime.storage) as session:
-                writer = await principal_for(session, self.runtime.access, actor.id, confinement=scope)
+                writer = (
+                    actor
+                    if job.get("execution_principal_id")
+                    else await principal_for(session, self.runtime.access, actor.id, confinement=scope)
+                )
                 if "write" not in allowed_verbs(writer, scope):
                     return []
                 model = await resolve_model(session, actor, scope, model_key)

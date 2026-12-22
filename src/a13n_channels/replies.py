@@ -116,7 +116,7 @@ class Replies:
     async def next_reply(self, account: Record) -> Record | None:
         rows = await self.store.query(
             """SELECT send.*, delivery.message_id AS source_message_id, delivery.binding_id,
-                      delivery.kind, delivery.conversation_id,
+                      delivery.channel_id, delivery.kind, delivery.execution_principal_id,
                       delivery.agent_id, delivery.status AS delivery_status
                FROM @channel_sends send JOIN @channel_deliveries delivery ON delivery.id = send.delivery_id
                WHERE delivery.channel_id = ? AND delivery.account_id = ? AND delivery.workspace_id = ?
@@ -181,7 +181,8 @@ class Replies:
             bot_mentioned=message.bot_mentioned,
             sender_id=message.sender_id,
         )
-        if route is None or not route.enabled or route.binding_id != reply["binding_id"] or not route.principal_id:
+        principal = route.delivery_principal(reply, message.sender_id) if route else None
+        if principal is None:
             raise ServiceError("forbidden", "The delivery route no longer authorizes this conversation.")
         async with short_session(self.runtime.storage) as session:
             authority = None
@@ -196,13 +197,13 @@ class Replies:
                     or run.current_attempt_id != reply["run_attempt_id"]
                     or run.organization_id != scope.organization_id
                     or run.workspace_id != scope.workspace_id
-                    or run.principal_id != route.principal_id
+                    or run.principal_id != principal
                     or run.agent_id != reply["agent_id"]
                     or reply["delivery_status"] not in {"queued", "submitted"}
                 ):
                     raise ServiceError("forbidden", "The channel run is no longer active.")
                 authority = ExecutionAuthority.model_validate(run.authority)
-            actor = await principal_for(session, self.runtime.access, route.principal_id, confinement=scope)
+            actor = await principal_for(session, self.runtime.access, principal, confinement=scope)
             authorize(actor, scope, "read", authority=authority)
             authorize(actor, scope, "run", authority=authority)
 

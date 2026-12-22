@@ -549,15 +549,12 @@ class ChannelTools(AbstractHarnessPlugin):
             bot_mentioned=message.bot_mentioned,
             sender_id=message.sender_id,
         )
-        if (
-            route is None
-            or not route.enabled
-            or route.binding_id != job["binding_id"]
-            or route.principal_id != principal_id
-        ):
+        if route is None or route.delivery_principal(job, message.sender_id) != principal_id:
             raise ModelRetry("The delivery route no longer authorizes this conversation.")
         try:
-            actor = await active.deliveries.actor(principal_id, account)
+            actor = await active.deliveries.actor(
+                principal_id, account, ceiling=route.execution_verbs.get(principal_id)
+            )
             scope = WorkspaceScope(account["organization_id"], workspace_id)
             authorize(actor, scope, "read", authority=authority)
             authorize(actor, scope, "run", authority=authority)
