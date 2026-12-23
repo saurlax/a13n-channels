@@ -99,7 +99,7 @@ The identity picker lists workspace members, including users with organization g
 
 Existing routes retain their sender allowlists, execution principal and `read`/`run` ceiling. Use **Configure execution identities** to upgrade a route explicitly. A mapping or permission ceiling change invalidates the previous binding, stops its pending channel deliveries and starts fresh managed Threads. Already accepted Service runs keep their original authority.
 
-Each matched message is submitted as one user input. Explicit mappings queue a new Run under the selected identity and reuse Thread history according to the route policy. Legacy routes can steer a compatible active Run. The route selects one of four Thread policies.
+Each matched message is submitted as one user input. Within a shared Thread, messages can steer a compatible active Run when the resolved execution identity and effective permissions match the Run's. This includes different senders mapped to the same identity through **All senders** or individual mappings. Other messages queue for a new Run under their own execution identity. The route selects one of four Thread policies.
 
 | Policy | Thread scope |
 | --- | --- |

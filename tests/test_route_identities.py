@@ -11,7 +11,7 @@ from a13n_harness.plugin_factories import build_harness_plugin_factory_catalog
 from a13n_service.infra.errors import ServiceError
 from a13n_service.infra.http import install_error_envelope
 from a13n_service.infra.tasks import Tasks
-from a13n_service.runs.schemas import NewThread
+from a13n_service.runs.schemas import Message, NewThread
 from a13n_service.tenancy.access import Access
 from a13n_service.tenancy.authorize import BUILT_IN_ROLES, Grant, Principal, WorkspaceScope, allowed_verbs
 from fastapi import FastAPI
@@ -21,7 +21,7 @@ from a13n_channels import app, delivery, replies
 from a13n_channels.database import QuerySession
 from a13n_channels.delivery import Deliveries
 from a13n_channels.replies import Replies, reply_generation
-from a13n_channels.routing import SenderIdentities, Source, select_route
+from a13n_channels.routing import Route, SenderIdentities, Source, select_route
 
 
 def test_route_api_delegates_only_effective_workspace_subsets_and_freezes_ceiling(channel_storage, published_agent):
@@ -504,6 +504,77 @@ def test_rebind_waits_for_service_acceptance_and_receipt_commit(channel_storage,
         (finished,) = await store.query("SELECT status, thread_id, entry_id, tool_key FROM @channel_deliveries")
         assert finished["status"] == "stopped" and finished["thread_id"] == "accepted"
         assert finished["entry_id"] == finished["tool_key"]
+
+    asyncio.run(exercise())
+
+
+def test_steering_uses_resolved_identity_and_authority_under_thread_lock(monkeypatch):
+    async def exercise():
+        scope = WorkspaceScope("org", "workspace")
+        route = Route(
+            **rule("Mapped", "ag_012345678901234567890123456789ab", ("channel", "group", "*")).model_dump(
+                exclude={"sender_identities"}
+            ),
+            id="route",
+            binding_id="binding",
+            principal_id=None,
+            sender_identities=SenderIdentities(
+                default_principal_id="owner",
+                senders={"channel": {"one": "owner", "two": "owner", "guest": "runner"}},
+            ),
+        )
+        thread = SimpleNamespace(
+            id="thread", session_id="session", current_run_id=None, purpose="chat", archived_at=None
+        )
+        session = SimpleNamespace(get_one=AsyncMock())
+        lock = AsyncMock(return_value=thread)
+        monkeypatch.setattr(delivery, "get_thread", lock)
+        monkeypatch.setattr(delivery, "workspace_scope", AsyncMock(return_value=scope))
+        monkeypatch.setattr(delivery, "find_request", AsyncMock(return_value=None))
+        monkeypatch.setattr(delivery, "record", lambda *args, **kwargs: None)
+        monkeypatch.setattr(delivery, "accept", AsyncMock())
+        monkeypatch.setattr(delivery.submit, "receipt", AsyncMock())
+        prepare = AsyncMock(return_value=SimpleNamespace(entry=SimpleNamespace(id="entry")))
+        monkeypatch.setattr(delivery.submit, "prepare_message", prepare)
+
+        async def send(sender, role="builder", binding="binding"):
+            principal = route.execution_principal("channel", "group", sender)
+            actor = Principal(principal, "user", (Grant("org", "workspace", BUILT_IN_ROLES[role]),), scope)
+            body = Message.model_validate(
+                {
+                    "agent_id": route.agent_id,
+                    delivery.MESSAGE_INPUT_FIELD: {"content": [{"type": "text", "text": sender}]},
+                    "options": {"labels": {"channels.binding": binding}},
+                    "delivery": "next_run",
+                }
+            )
+            await delivery.accept_input(
+                session, None, actor, "workspace", body, request_key=sender, thread_id=thread.id
+            )
+            lock.assert_called_with(session, "workspace", thread.id, lock="acceptance")
+            return prepare.call_args.args[5]
+
+        first = await send("one")
+        assert first.delivery == "next_run"
+        thread.current_run_id = "run"
+        current = SimpleNamespace(
+            id="run",
+            principal_id="owner",
+            authority=prepare.call_args.kwargs["authority"].model_dump(mode="json"),
+            agent_id=route.agent_id,
+            agent_revision_id="revision",
+            options=first.options.model_dump(mode="json"),
+            options_digest=first.options.digest(),
+        )
+        session.get_one.return_value = current
+        for sender in ("one", "two", "unlisted", "other"):
+            assert (await send(sender)).delivery == "steer"
+        for queued in (await send("guest"), await send("one", "runner"), await send("one", binding="changed")):
+            assert queued.delivery == "next_run"
+            assert queued.options.digest() != current.options_digest
+        # A Run from outside the route may reuse the same options.
+        current.principal_id = "other"
+        assert (await send("two")).delivery == "next_run"
 
     asyncio.run(exercise())
 

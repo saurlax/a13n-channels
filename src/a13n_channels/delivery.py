@@ -1,6 +1,7 @@
 """Submit matched channel messages through the host Service and relay the reply."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -23,10 +24,11 @@ from a13n_service.resources.models.service import resolve_model
 from a13n_service.resources.uploads import service as uploads
 from a13n_service.runs import entries, runs, submit
 from a13n_service.runs.accept import accept
-from a13n_service.runs.inbox import Request, check_replay, find_request
+from a13n_service.runs.inbox import Request, check_replay, compatible_steer, find_request
 from a13n_service.runs.runtime import Runtime
-from a13n_service.runs.schemas import Failure, Message, NewThread, Submitted
+from a13n_service.runs.schemas import Failure, Message, NewThread, RunOptions, Submitted
 from a13n_service.runs.tables import InboxEntryRow, RunRow, ThreadRow
+from a13n_service.runs.threads import get_thread, require_open
 from a13n_service.tenancy.access import lock_organization, principal_for, workspace_scope
 from a13n_service.tenancy.authorize import (
     Grant,
@@ -36,6 +38,7 @@ from a13n_service.tenancy.authorize import (
     allowed_verbs,
     authorize,
     execution_authority,
+    same_authority,
 )
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -108,14 +111,35 @@ async def accept_input(
         check_replay(existing, request)
         return await submit.receipt(session, await session.get_one(ThreadRow, existing.thread_id), existing)
     authority = execution_authority(actor, scope)
+    # Service checks the submitted options digest again when a pending steer is collected.
+    # Bind that digest to the effective identity and permissions across Run turnover.
+    if "channels.binding" in body.options.labels:
+        labels = {
+            **body.options.labels,
+            "channels.authority": hashlib.sha256(authority.model_dump_json().encode()).hexdigest(),
+        }
+        body = body.model_copy(update={"options": body.options.model_copy(update={"labels": labels})})
     if thread_id is None:
         assert isinstance(body, NewThread)
         thread, source = await submit.prepare_thread(
             session, runtime, actor, scope, body, request=request, authority=authority
         )
     else:
-        thread, source = await submit.prepare_existing_thread(
-            session, runtime, actor, scope, thread_id, body, request, authority=authority
+        thread = await get_thread(session, workspace_id, thread_id, lock="acceptance")
+        require_open(thread)
+        # Frozen requests from earlier releases can still specify steer.
+        body = body.model_copy(update={"delivery": "next_run"})
+        if thread.current_run_id is not None:
+            current = await session.get_one(RunRow, thread.current_run_id)
+            steer = body.model_copy(update={"delivery": "steer"})
+            if (
+                current.principal_id == actor.id
+                and same_authority(current.authority, authority.model_dump(mode="json"))
+                and compatible_steer(steer, steer.options, current, RunOptions.model_validate(current.options))
+            ):
+                body = steer
+        source = await submit.prepare_message(
+            session, runtime, actor, scope, thread, body, request, authority=authority
         )
     await accept(session, runtime, thread, explicit=source)
     assert source.entry is not None
@@ -403,8 +427,8 @@ class Deliveries:
             content = [{"type": "text", "text": text[:65536]}]
             body = {
                 "agent_id": job["agent_id"],
-                # Service steering inherits the running execution's authority.
-                "delivery": "next_run" if job.get("execution_principal_id") else "steer",
+                # Choose steering under the Thread lock at acceptance.
+                "delivery": "next_run",
                 "payload": {"content": content},
             }
             if scope is not None:
