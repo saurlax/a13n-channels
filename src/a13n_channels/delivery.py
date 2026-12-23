@@ -12,8 +12,9 @@ from secrets import token_hex
 
 import httpx
 from a13n_harness import ModelCapability
+from a13n_service.infra.audit import record
 from a13n_service.infra.db import short_session
-from a13n_service.infra.errors import ServiceError
+from a13n_service.infra.errors import ServiceError, conflict
 from a13n_service.resources.agents import service as agents
 from a13n_service.resources.agents.toolsets import default_toolsets
 from a13n_service.resources.assets import service as assets
@@ -21,20 +22,31 @@ from a13n_service.resources.assets.schemas import AssetCreate
 from a13n_service.resources.models.service import resolve_model
 from a13n_service.resources.uploads import service as uploads
 from a13n_service.runs import entries, runs, submit
+from a13n_service.runs.accept import accept
+from a13n_service.runs.inbox import Request, check_replay, find_request
 from a13n_service.runs.runtime import Runtime
-from a13n_service.runs.schemas import Failure, Message, NewThread
+from a13n_service.runs.schemas import Failure, Message, NewThread, Submitted
 from a13n_service.runs.tables import InboxEntryRow, RunRow, ThreadRow
-from a13n_service.tenancy.access import principal_for
-from a13n_service.tenancy.authorize import Grant, Principal, Verb, WorkspaceScope, allowed_verbs, authorize
+from a13n_service.tenancy.access import lock_organization, principal_for, workspace_scope
+from a13n_service.tenancy.authorize import (
+    Grant,
+    Principal,
+    Verb,
+    WorkspaceScope,
+    allowed_verbs,
+    authorize,
+    execution_authority,
+)
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from a13n_channels.accounts import Accounts
 from a13n_channels.channels.qq_content import image_type, open_attachment
-from a13n_channels.database import Record
+from a13n_channels.database import QuerySession, Record
 from a13n_channels.messages import ChannelMessage, message_from_row
 from a13n_channels.replies import REPLY_WAIT_SECONDS, Replies, needs_listener, reply_generation
-from a13n_channels.routing import Route, select_route
+from a13n_channels.routing import Route, lock_routes, read_routes, select_route
 from a13n_channels.tools import DELIVERY_FACTORY_KEY, FACTORY_KEY
 
 log = logging.getLogger(__name__)
@@ -75,6 +87,50 @@ def _service_message_body(body: dict[str, object]) -> dict[str, object]:
     return request
 
 
+async def accept_input(
+    session: AsyncSession,
+    runtime: Runtime,
+    actor: Principal,
+    workspace_id: str,
+    body: Message,
+    *,
+    request_key: str,
+    thread_id: str | None,
+) -> Submitted:
+    # The transactional Service convenience methods reload unrestricted grants. Pass the channel ceiling
+    # through the same Service preparation and acceptance primitives using our caller-owned transaction.
+    scope = await workspace_scope(session, actor, workspace_id, "run")
+    request = Request.of(request_key, "thread" if thread_id is None else "message", thread_id or workspace_id, body)
+    existing = await find_request(session, workspace_id, actor.id, request_key)
+    if existing is not None:
+        if existing.app_id is not None:
+            raise conflict("request", request_key, "idempotency_key_reused")
+        check_replay(existing, request)
+        return await submit.receipt(session, await session.get_one(ThreadRow, existing.thread_id), existing)
+    authority = execution_authority(actor, scope)
+    if thread_id is None:
+        assert isinstance(body, NewThread)
+        thread, source = await submit.prepare_thread(
+            session, runtime, actor, scope, body, request=request, authority=authority
+        )
+    else:
+        thread, source = await submit.prepare_existing_thread(
+            session, runtime, actor, scope, thread_id, body, request, authority=authority
+        )
+    await accept(session, runtime, thread, explicit=source)
+    assert source.entry is not None
+    record(
+        session,
+        scope,
+        actor_id=actor.id,
+        action="thread.create" if thread_id is None else "thread.message",
+        target_kind="thread",
+        target_id=thread.id,
+        details={"session_id": thread.session_id, "entry_id": source.entry.id},
+    )
+    return await submit.receipt(session, thread, source.entry)
+
+
 class Deliveries:
     def __init__(self, store: Accounts, runtime: Runtime, send_reply: Callable[[Record, str, str], Awaitable[str]]):
         self.store = store
@@ -82,10 +138,20 @@ class Deliveries:
         self.send_reply = send_reply
         self.replies = Replies(store, runtime)
 
-    async def actor(self, principal_id: str, account: Record, *, ceiling: frozenset[Verb] | None = None) -> Principal:
+    async def actor(
+        self,
+        principal_id: str,
+        account: Record,
+        *,
+        ceiling: frozenset[Verb] | None = None,
+        session: AsyncSession | None = None,
+    ) -> Principal:
         scope = WorkspaceScope(account["organization_id"], account["workspace_id"])
-        async with short_session(self.runtime.storage) as session:
-            actor = await principal_for(session, self.runtime.access, principal_id, confinement=scope)
+        if session is None:
+            async with short_session(self.runtime.storage) as reader:
+                actor = await principal_for(reader, self.runtime.access, principal_id, confinement=scope)
+        else:
+            actor = await principal_for(session, self.runtime.access, principal_id, confinement=scope, share=True)
         # Legacy routes retain their read/run ceiling. Mapped routes retain the approved workspace verbs.
         verbs = allowed_verbs(actor, scope) & (ceiling if ceiling is not None else {"read", "run"})
         actor = replace(actor, grants=(Grant(scope.organization_id, scope.workspace_id, verbs),))
@@ -218,25 +284,14 @@ class Deliveries:
             await self.finish(job, "stopped")
             return
         try:
-            actor = await self.actor(principal, account, ceiling=route.execution_verbs.get(principal))
-            recheck = job.get("execution_principal_id") and (
-                job["status"] == "wake_queued" or (job["status"] == "queued" and job["tool_key"] is not None)
-            )
-            # Fresh target requests already check the job state when freezing their request.
-            if recheck and not await self.store.query(
-                "SELECT id FROM @channel_deliveries WHERE id = ? AND status = ? AND binding_id = ?",
-                job["id"],
-                job["status"],
-                job["binding_id"],
-            ):
-                return
             match job["status"]:
                 case "wake_queued":
-                    await self.submit_wake(job, actor, route, message)
+                    await self.submit_wake(job, account, route, message)
                 case "wake_submitted" | "submitted":
+                    actor = await self.actor(principal, account, ceiling=route.execution_verbs.get(principal))
                     await self.collect(job, actor, account)
                 case "queued":
-                    await self.submit(job, account, actor, route, message, qq_context=source.get("context"))
+                    await self.submit(job, account, principal, route, message, qq_context=source.get("context"))
         except ServiceError as error:
             if error.code in {"unavailable", "internal", "rate_limited", "unauthenticated", "forbidden"}:
                 await self.later(job, 30, f"service:{error.code}")
@@ -246,7 +301,7 @@ class Deliveries:
             log.exception("Channel delivery %s could not be confirmed", job["id"])
             await self.later(job, 10, "service_unavailable")
 
-    async def submit_wake(self, job: Record, actor: Principal, route: Route, message: ChannelMessage) -> None:
+    async def submit_wake(self, job: Record, account: Record, route: Route, message: ChannelMessage) -> None:
         body = NewThread.model_validate(
             {
                 "agent_id": route.wake_agent_id,
@@ -299,22 +354,13 @@ class Deliveries:
                 },
             }
         )
-        receipt, _ = await submit.create_thread(
-            self.runtime, actor, job["workspace_id"], body, request_key=f"channels-wake-{job['id']}"
-        )
-        await self.store.query(
-            """UPDATE @channel_deliveries SET status = 'wake_submitted', thread_id = ?, entry_id = ?,
-               next_at = 0, error = NULL WHERE id = ? AND status = 'wake_queued'""",
-            receipt.thread.id,
-            receipt.entry.id,
-            job["id"],
-        )
+        await self.submit_current(job, account, message, body, request_key=f"channels-wake-{job['id']}")
 
     async def submit(
         self,
         job: Record,
         account: Record,
-        actor: Principal,
+        principal: str,
         route: Route,
         message: ChannelMessage,
         *,
@@ -337,6 +383,7 @@ class Deliveries:
             thread_id, body = request["thread_id"], request["body"]
             generation = request.get("context_generation", 0)
         else:
+            actor = await self.actor(principal, account, ceiling=route.execution_verbs.get(principal))
             source = {
                 "channel": platform,
                 "kind": message.kind,
@@ -404,24 +451,68 @@ class Deliveries:
             )
             if not frozen:
                 return
-        if thread_id is not None:
-            receipt, _ = await submit.submit_message(
-                self.runtime,
-                actor,
-                job["workspace_id"],
-                thread_id,
-                Message.model_validate(_service_message_body(body)),
-                request_key=key,
+        command = (NewThread if thread_id is None else Message).model_validate(_service_message_body(body))
+        await self.submit_current(
+            job,
+            account,
+            message,
+            command,
+            request_key=key,
+            thread_id=thread_id,
+            thread_scope=scope,
+            generation=generation,
+        )
+
+    async def submit_current(
+        self,
+        job: Record,
+        account: Record,
+        message: ChannelMessage,
+        body: Message,
+        *,
+        request_key: str,
+        thread_id: str | None = None,
+        thread_scope: tuple[str, str, str, str, str] | None = None,
+        generation: int = 0,
+    ) -> None:
+        workspace = job["workspace_id"]
+        wake = job["status"] == "wake_queued"
+        async with self.store.transaction() as db:
+            # Follow Service's authority lock order, then serialize against route mutations and ingestion.
+            await lock_organization(db.session, account["organization_id"])
+            await lock_routes(db, workspace)
+            current = (
+                (
+                    await db.execute(
+                        """SELECT * FROM @channel_deliveries WHERE id = ? AND status = ? AND binding_id = ?
+                   AND tool_key IS NOT DISTINCT FROM ? FOR UPDATE""",
+                        (job["id"], job["status"], job["binding_id"], None if wake else request_key),
+                    )
+                )
+                .mappings()
+                .first()
             )
-        else:
-            receipt, _ = await submit.create_thread(
-                self.runtime,
-                actor,
-                job["workspace_id"],
-                NewThread.model_validate(_service_message_body(body)),
-                request_key=key,
+            if current is None:
+                return
+            route = select_route(
+                await read_routes(db, workspace),
+                message.channel_id,
+                message.kind,
+                message.conversation_id,
+                bot_mentioned=message.bot_mentioned,
+                sender_id=message.sender_id,
             )
-        await self.save_receipt(job, scope, receipt.thread.id, receipt.entry.id, generation)
+            principal = route.delivery_principal(current, message.sender_id) if route else None
+            if route is None or principal is None or (wake and route.wake_agent_id != body.agent_id):
+                await db.execute("UPDATE @channel_deliveries SET status = 'stopped' WHERE id = ?", (job["id"],))
+                return
+            actor = await self.actor(
+                principal, account, ceiling=route.execution_verbs.get(principal), session=db.session
+            )
+            receipt = await accept_input(
+                db.session, self.runtime, actor, workspace, body, request_key=request_key, thread_id=thread_id
+            )
+            await self.save_receipt(db, job, thread_scope, receipt, generation)
 
     async def retained_thread(
         self, workspace_id: str, scope: tuple[str, str, str, str, str], idle_seconds: int
@@ -556,31 +647,28 @@ class Deliveries:
 
     async def save_receipt(
         self,
+        db: QuerySession,
         job: Record,
         scope: tuple[str, str, str, str, str] | None,
-        thread_id: str,
-        entry_id: str,
+        receipt: Submitted,
         generation: int,
     ) -> None:
-        async with self.store.transaction() as db:
-            saved = (
-                await db.execute(
-                    """UPDATE @channel_deliveries SET status = 'submitted', thread_id = ?, entry_id = ?, next_at = 0, error = NULL,
-                   tool_request = NULL
-                   WHERE id = ? AND status = 'queued'""",
-                    (thread_id, entry_id, job["id"]),
-                )
-            ).rowcount
-            if saved and scope is not None:
-                await db.execute(
-                    """INSERT INTO @channel_threads
-                       (binding_id, channel_id, account_id, kind, conversation_id, thread_id)
-                       SELECT ?, ?, ?, ?, ?, ?
-                       WHERE COALESCE((SELECT generation FROM @channel_route_context_resets WHERE route_id = ?), 0) = ?
-                       ON CONFLICT (binding_id, channel_id, account_id, kind, conversation_id) DO UPDATE SET
-                           thread_id = excluded.thread_id""",
-                    (*scope, thread_id, job["route_id"], generation),
-                )
+        status = "wake_submitted" if job["status"] == "wake_queued" else "submitted"
+        await db.execute(
+            """UPDATE @channel_deliveries SET status = ?, thread_id = ?, entry_id = ?, next_at = 0, error = NULL,
+               tool_request = NULL WHERE id = ?""",
+            (status, receipt.thread.id, receipt.entry.id, job["id"]),
+        )
+        if scope is not None:
+            await db.execute(
+                """INSERT INTO @channel_threads
+                   (binding_id, channel_id, account_id, kind, conversation_id, thread_id)
+                   SELECT ?, ?, ?, ?, ?, ?
+                   WHERE COALESCE((SELECT generation FROM @channel_route_context_resets WHERE route_id = ?), 0) = ?
+                   ON CONFLICT (binding_id, channel_id, account_id, kind, conversation_id) DO UPDATE SET
+                       thread_id = excluded.thread_id""",
+                (*scope, receipt.thread.id, job["route_id"], generation),
+            )
 
     async def claim_failure_notice(self, delivery_id: str, status: str, text: str, account: Record) -> bool:
         async with self.store.transaction() as db:

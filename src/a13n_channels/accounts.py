@@ -26,7 +26,15 @@ from a13n_channels.messages import (
     parse_timestamp,
     safe_structure,
 )
-from a13n_channels.routing import Route, RouteInput, enqueue, github_channel_ids, read_routes, validate_route
+from a13n_channels.routing import (
+    Route,
+    RouteInput,
+    enqueue,
+    github_channel_ids,
+    lock_routes,
+    read_routes,
+    validate_route,
+)
 
 LATEST_FIELDS = (
     "latest_sequence",
@@ -355,7 +363,7 @@ class Accounts:
         execution_verbs: dict[str, frozenset[Verb]] | None = None,
     ) -> Route:
         async with self.transaction() as db:
-            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 60413))", (workspace_id,))
+            await lock_routes(db, workspace_id)
             routes = await read_routes(db, workspace_id)
             previous = next((route for route in routes if route.id == route_id), None)
             if not create and previous is None:
@@ -372,6 +380,16 @@ class Accounts:
             legacy_principal = principal_id if identities is None else None
             sender_channels = identities.senders.keys() if identities is not None else body.allowed_users.keys()
             github_channels = await github_channel_ids(db, workspace_id)
+            source_channels = {source.channel_id for source in body.sources}
+            if identities is not None and any(
+                channel not in source_channels and ("*" not in source_channels or channel in github_channels)
+                for channel in sender_channels
+            ):
+                raise ServiceError(
+                    "invalid_argument",
+                    "Choose a source covering every sender mapping account.",
+                    {"field": "sender_mapping_account"},
+                )
             if body.enabled and any(
                 (source.channel_id in github_channels or source.kind in GITHUB_KINDS)
                 and (source.repository is None or not body.sender_ids(source.channel_id))
@@ -391,7 +409,7 @@ class Accounts:
                         "invalid_argument", "Enter distinct, valid GitHub usernames.", {"field": "allowed_users"}
                     )
             validate_route(body, routes, route_id, github_channels)
-            for channel_id in {source.channel_id for source in body.sources} | sender_channels:
+            for channel_id in source_channels | sender_channels:
                 if channel_id == "*":
                     if channel_id in sender_channels:
                         raise ServiceError("invalid_argument", "Choose an account for each allowed user.")
@@ -450,7 +468,11 @@ class Accounts:
                 and previous.principal_id == legacy_principal
                 and previous.sender_identities == identities
                 and previous.execution_verbs == execution_verbs
-                and (identities is None or previous.sources == body.sources)
+                and (
+                    identities is None
+                    or {(s.address, s.mentions_only) for s in previous.sources}
+                    == {(s.address, s.mentions_only) for s in body.sources}
+                )
                 else new_object_id("chbind")
             )
             route = Route(
@@ -503,7 +525,7 @@ class Accounts:
 
     async def delete_route(self, workspace_id: str, route_id: str) -> None:
         async with self.transaction() as db:
-            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 60413))", (workspace_id,))
+            await lock_routes(db, workspace_id)
             row = (
                 (
                     await db.execute(
@@ -521,7 +543,7 @@ class Accounts:
 
     async def reset_conversations(self, workspace_id: str, route_id: str) -> None:
         async with self.transaction() as db:
-            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 60413))", (workspace_id,))
+            await lock_routes(db, workspace_id)
             row = (
                 (
                     await db.execute(

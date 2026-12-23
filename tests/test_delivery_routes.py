@@ -37,6 +37,17 @@ def prompt_name(message):
     return channel_input(message)[1].split(": prompt-", 1)[1]
 
 
+def mock_submit(monkeypatch, create, append=None):
+    async def accept_input(_session, runtime, actor, workspace, body, *, request_key, thread_id):
+        if thread_id is None:
+            receipt, _ = await create(runtime, actor, workspace, body, request_key=request_key)
+        else:
+            receipt, _ = await append(runtime, actor, workspace, thread_id, body, request_key=request_key)
+        return receipt
+
+    monkeypatch.setattr(delivery, "accept_input", accept_input)
+
+
 @pytest.mark.parametrize("field", ["input", "payload"])
 def test_frozen_delivery_payload_maps_to_service_input(field, monkeypatch):
     monkeypatch.setattr(delivery, "MESSAGE_INPUT_FIELD", field)
@@ -176,7 +187,7 @@ def test_qq_mention_reaches_model_in_channel_source(
             return_value=(SimpleNamespace(thread=SimpleNamespace(id="thread"), entry=SimpleNamespace(id="entry")), True)
         )
         monkeypatch.setattr(Deliveries, "actor", AsyncMock(return_value=object()))
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
+        mock_submit(monkeypatch, create)
         deliveries = Deliveries(store, SimpleNamespace(storage=None), AsyncMock())
         await deliveries.process({"channel": account})
 
@@ -288,7 +299,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
             assert storage is runtime.storage
             yield object()
 
-        async def owner(_session, current_access, principal_id, *, confinement):
+        async def owner(_session, current_access, principal_id, *, confinement, share=False):
             assert current_access is access and principal_id == "owner"
             assert confinement.workspace_id == "workspace" and confinement.organization_id == "org"
             verbs = frozenset({"admin", "write", "read", "run"} if owner_active else {"read"})
@@ -389,8 +400,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
         monkeypatch.setattr(delivery, "open_attachment", download)
         monkeypatch.setattr(delivery.uploads, "stage", stage)
         monkeypatch.setattr(delivery.assets, "create_asset", create_asset)
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(delivery.entries, "get_entry", read_entry)
         monkeypatch.setattr(delivery.runs, "get", read_run)
 
@@ -481,15 +491,14 @@ def test_thread_destination_controls_reuse_and_queue_order(
         async def append(_runtime, _actor, _workspace, thread_id, message, *, request_key):
             return accept(message, thread_id)
 
-        async def actor(_self, _principal, _account, *, ceiling):
+        async def actor(_self, _principal, _account, *, ceiling, session=None):
             assert ceiling is None
             return object()
 
         async def collect(_self, _job, _actor, _account):
             pass
 
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(Deliveries, "actor", actor)
         monkeypatch.setattr(Deliveries, "collect", collect)
         monkeypatch.setattr(Deliveries, "has_context_activity", AsyncMock(return_value=True))
@@ -532,8 +541,7 @@ def test_managed_thread_rolls_over_after_idle_and_freezes_retry(channel_storage,
             submissions.append((name, thread_id, request_key))
             return SimpleNamespace(thread=SimpleNamespace(id=thread_id), entry=SimpleNamespace(id=name)), True
 
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(Deliveries, "actor", AsyncMock(return_value=object()))
         monkeypatch.setattr(Deliveries, "collect", AsyncMock())
         activity = AsyncMock(side_effect=[True, True, False])
@@ -614,8 +622,7 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
                 raise ServiceError("unavailable", "Receipt unavailable.")
             return receipt(name, thread_id)
 
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(Deliveries, "actor", AsyncMock(return_value=object()))
         collect = AsyncMock()
         monkeypatch.setattr(Deliveries, "collect", collect)
@@ -760,7 +767,7 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storag
         async def jobs():
             return await store.query("SELECT * FROM @channel_deliveries WHERE message_id = 'mention'")
 
-        async def actor(_self, principal, _account, *, ceiling):
+        async def actor(_self, principal, _account, *, ceiling, session=None):
             assert principal == "owner" and ceiling == frozenset({"read", "run"})
             return principal
 
@@ -778,7 +785,7 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storag
             return SimpleNamespace(status="completed", resumed_by_id=None, output=output)
 
         monkeypatch.setattr(Deliveries, "actor", actor)
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
+        mock_submit(monkeypatch, create)
         monkeypatch.setattr(delivery.entries, "get_entry", entry)
         monkeypatch.setattr(delivery.runs, "get", run)
         deliveries = Deliveries(store, SimpleNamespace(storage=None), AsyncMock())

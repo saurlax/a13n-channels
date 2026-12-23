@@ -11,12 +11,14 @@ from a13n_harness.plugin_factories import build_harness_plugin_factory_catalog
 from a13n_service.infra.errors import ServiceError
 from a13n_service.infra.http import install_error_envelope
 from a13n_service.infra.tasks import Tasks
+from a13n_service.runs.schemas import NewThread
 from a13n_service.tenancy.access import Access
 from a13n_service.tenancy.authorize import BUILT_IN_ROLES, Grant, Principal, WorkspaceScope, allowed_verbs
 from fastapi import FastAPI
-from test_delivery_routes import incoming, prompt_name, rule, store_for
+from test_delivery_routes import incoming, mock_submit, prompt_name, rule, store_for
 
 from a13n_channels import app, delivery, replies
+from a13n_channels.database import QuerySession
 from a13n_channels.delivery import Deliveries
 from a13n_channels.replies import Replies, reply_generation
 from a13n_channels.routing import SenderIdentities, Source, select_route
@@ -191,7 +193,7 @@ def test_mapped_deliveries_retry_and_reuse_threads_by_principal(channel_storage,
             )
         worker = Deliveries(store, SimpleNamespace(storage=None), AsyncMock())
         monkeypatch.setattr(worker, "has_context_activity", AsyncMock(return_value=True))
-        monkeypatch.setattr(worker, "actor", AsyncMock(side_effect=lambda principal, account, ceiling: principal))
+        monkeypatch.setattr(worker, "actor", AsyncMock(side_effect=lambda principal, account, **kwargs: principal))
         attempts = []
 
         async def create(_runtime, actor, _workspace, message, *, request_key):
@@ -208,8 +210,7 @@ def test_mapped_deliveries_retry_and_reuse_threads_by_principal(channel_storage,
             assert (actor, thread_id, prompt_name(message)) == ("owner", "thread-owner", "three")
             return SimpleNamespace(thread=SimpleNamespace(id=thread_id), entry=SimpleNamespace(id="later")), True
 
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         for name in ("one", "two", "one", "three"):
             (job,) = await store.query("SELECT * FROM @channel_deliveries WHERE message_id = ?", name)
             await worker.advance(job, account, [route])
@@ -342,5 +343,249 @@ def test_explicit_default_never_grants_github_access(channel_storage):
         assert route.execution_principal("gh", "issue", "ALICE") == "runner"
         assert select_route([route], "gh", "issue", "owner/repo#7", sender_id="bob") is None
         assert select_route([route], "gh", "issue", "owner/other#7", sender_id="alice") is None
+
+    asyncio.run(exercise())
+
+
+def test_source_reordering_preserves_binding_deliveries_and_threads(channel_storage):
+    async def exercise():
+        store = store_for(channel_storage)
+        for channel in ("channel", "second"):
+            await store.query(
+                "INSERT INTO @qq_accounts VALUES (?, 'org', 'workspace', 'QQ', ?, 'credentials', 1)", channel, channel
+            )
+        body = rule(
+            "Original",
+            "agent",
+            ("channel", "private", "one"),
+            ("second", "private", "two"),
+            ("channel", "private", "three"),
+        )
+        body.sender_identities = SenderIdentities(default_principal_id="owner")
+        verbs = {"owner": BUILT_IN_ROLES["runner"]}
+        saved = await store.save_route("workspace", "route", body, "owner", True, execution_verbs=verbs)
+        await store.receive(incoming("pending", "one"), "credentials")
+        await store.query(
+            "INSERT INTO @channel_threads VALUES (?, 'channel', 'channel', 'private', 'one', 'retained')",
+            saved.binding_id,
+        )
+        a, b, c = body.sources
+        reordered = body.model_copy(update={"name": "Renamed", "sources": [a, c, b]})
+        revised = await store.save_route("workspace", "route", reordered, "owner", False, execution_verbs=verbs)
+        assert revised.binding_id == saved.binding_id
+        assert (await store.query("SELECT status FROM @channel_deliveries"))[0]["status"] == "queued"
+        assert (await store.query("SELECT thread_id FROM @channel_threads"))[0]["thread_id"] == "retained"
+
+    asyncio.run(exercise())
+
+
+def test_sender_mapping_requires_covered_account(channel_storage):
+    async def exercise():
+        store = store_for(channel_storage)
+        await store.query(
+            "INSERT INTO @qq_accounts VALUES ('a', 'org', 'workspace', 'QQ A', 'bot-a', 'credentials', 1)"
+        )
+        await store.query(
+            "INSERT INTO @qq_accounts VALUES ('b', 'org', 'workspace', 'QQ B', 'bot-b', 'credentials', 1)"
+        )
+        await store.query(
+            "INSERT INTO @github_accounts VALUES ('gh', 'org', 'workspace', 'GitHub', 'github_app', 'bot', '{}', '')"
+        )
+        body = rule("Scoped", "agent", ("a", "private", "*"))
+        body.sender_identities = SenderIdentities(senders={"b": {"user": "owner"}})
+        verbs = {"owner": BUILT_IN_ROLES["runner"]}
+        with pytest.raises(ServiceError) as rejected:
+            await store.save_route("workspace", "route", body, "owner", True, execution_verbs=verbs)
+        assert rejected.value.details["field"] == "sender_mapping_account"
+        body.sources = [Source(channel_id="*", kind="*", conversation_id="*")]
+        await store.save_route("workspace", "route", body, "owner", True, execution_verbs=verbs)
+        body.sender_identities = SenderIdentities(senders={"gh": {"user": "owner"}})
+        with pytest.raises(ServiceError, match="covering every sender mapping account"):
+            await store.save_route("workspace", "route", body, "owner", False, execution_verbs=verbs)
+        body.sources.append(Source(channel_id="gh", kind="issue", conversation_id="*", repository="owner/repo"))
+        await store.save_route("workspace", "route", body, "owner", False, execution_verbs=verbs)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("phase", ["wake", "fresh", "retry"])
+def test_rebinding_before_acceptance_stops_stale_submission(channel_storage, published_agent, monkeypatch, phase):
+    async def exercise():
+        store = store_for(channel_storage)
+        await store.query(
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'QQ', 'bot', 'credentials', 1)"
+        )
+        (account,) = await store.query("SELECT * FROM @channel_accounts")
+        body = rule("Mapped", "ag_012345678901234567890123456789ab", ("channel", "private", "*"))
+        if phase == "wake":
+            body.wake_agent_id = "ag_abcdefabcdefabcdefabcdefabcdefab"
+        body.sender_identities = SenderIdentities(default_principal_id="old")
+        ceiling = BUILT_IN_ROLES["builder"]
+        route = await store.save_route("workspace", "route", body, "editor", True, execution_verbs={"old": ceiling})
+        await store.receive(incoming("pending"), "credentials")
+        worker = Deliveries(store, SimpleNamespace(storage=None), AsyncMock())
+        monkeypatch.setattr(worker, "actor", AsyncMock(return_value=object()))
+        accept_input = AsyncMock(side_effect=ServiceError("unavailable", "Retry"))
+        monkeypatch.setattr(delivery, "accept_input", accept_input)
+        if phase == "retry":
+            (job,) = await store.query("SELECT * FROM @channel_deliveries")
+            await worker.advance(job, account, [route])
+            accept_input.assert_awaited_once()
+            accept_input.reset_mock()
+
+        ready, proceed = asyncio.Event(), asyncio.Event()
+        submit_current = worker.submit_current
+
+        async def before_acceptance(*args, **kwargs):
+            ready.set()
+            await proceed.wait()
+            await submit_current(*args, **kwargs)
+
+        monkeypatch.setattr(worker, "submit_current", before_acceptance)
+        (job,) = await store.query("SELECT * FROM @channel_deliveries")
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(worker.advance(job, account, [route]))
+            await ready.wait()
+            body.sender_identities = SenderIdentities(default_principal_id="new")
+            await store.save_route("workspace", "route", body, "editor", False, execution_verbs={"new": ceiling})
+            proceed.set()
+        accept_input.assert_not_awaited()
+        assert (await store.query("SELECT status FROM @channel_deliveries"))[0]["status"] == "stopped"
+
+    asyncio.run(exercise())
+
+
+def test_rebind_waits_for_service_acceptance_and_receipt_commit(channel_storage, published_agent, monkeypatch):
+    async def exercise():
+        store = store_for(channel_storage)
+        await store.query(
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'QQ', 'bot', 'credentials', 1)"
+        )
+        (account,) = await store.query("SELECT * FROM @channel_accounts")
+        body = rule("Mapped", "ag_012345678901234567890123456789ab", ("channel", "private", "*"))
+        body.sender_identities = SenderIdentities(default_principal_id="old")
+        ceiling = BUILT_IN_ROLES["builder"]
+        route = await store.save_route("workspace", "route", body, "editor", True, execution_verbs={"old": ceiling})
+        await store.receive(incoming("pending"), "credentials")
+        worker = Deliveries(store, SimpleNamespace(access=None, storage=channel_storage), AsyncMock())
+        entered, release, editing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        scope = WorkspaceScope("org", "workspace")
+
+        async def principal_for(_session, _access, principal_id, *, confinement, share=False):
+            assert principal_id == "old" and confinement == scope
+            return Principal(principal_id, "user", (Grant("org", None, BUILT_IN_ROLES["admin"]),), confinement)
+
+        async def accept_input(session, _runtime, actor, _workspace, _body, *, request_key, thread_id):
+            assert session.in_transaction() and thread_id is None
+            assert actor.id == "old" and allowed_verbs(actor, scope) == ceiling
+            entered.set()
+            await release.wait()
+            return SimpleNamespace(thread=SimpleNamespace(id="accepted"), entry=SimpleNamespace(id=request_key))
+
+        async def rebind():
+            editing.set()
+            body.sender_identities = SenderIdentities(default_principal_id="new")
+            return await store.save_route("workspace", "route", body, "editor", False, execution_verbs={"new": ceiling})
+
+        monkeypatch.setattr(delivery, "principal_for", principal_for)
+        monkeypatch.setattr(delivery, "accept_input", accept_input)
+        (job,) = await store.query("SELECT * FROM @channel_deliveries")
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(worker.advance(job, account, [route]))
+            await entered.wait()
+            edit = tasks.create_task(rebind())
+            await editing.wait()
+            (locked,) = await store.query(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('workspace', 60413)) AS acquired"
+            )
+            assert not locked["acquired"] and not edit.done()
+            release.set()
+        assert edit.result().binding_id != route.binding_id
+        (finished,) = await store.query("SELECT status, thread_id, entry_id, tool_key FROM @channel_deliveries")
+        assert finished["status"] == "stopped" and finished["thread_id"] == "accepted"
+        assert finished["entry_id"] == finished["tool_key"]
+
+    asyncio.run(exercise())
+
+
+def test_native_acceptance_replays_same_request_with_capped_authority(monkeypatch):
+    async def exercise():
+        scope = WorkspaceScope("org", "workspace")
+        verbs = BUILT_IN_ROLES["builder"]
+        actor = Principal("owner", "user", (Grant("org", "workspace", verbs),), scope)
+        thread = SimpleNamespace(id="thread", session_id="session")
+        entry = SimpleNamespace(id="entry", app_id=None, thread_id=thread.id)
+        session = SimpleNamespace(get_one=AsyncMock(return_value=thread))
+        lookup = AsyncMock(return_value=None)
+
+        async def prepare_thread(_session, _runtime, _actor, _scope, _body, *, request, authority):
+            assert authority.principal_id == actor.id and authority.verbs == verbs
+            entry.request_kind = request.kind
+            entry.request_target = request.target
+            entry.request_digest = request.digest
+            return thread, SimpleNamespace(entry=entry)
+
+        accept = AsyncMock()
+        receipt = SimpleNamespace(entry=entry, thread=thread)
+        monkeypatch.setattr(delivery, "workspace_scope", AsyncMock(return_value=scope))
+        monkeypatch.setattr(delivery, "find_request", lookup)
+        monkeypatch.setattr(delivery, "accept", accept)
+        monkeypatch.setattr(delivery, "record", lambda *args, **kwargs: None)
+        monkeypatch.setattr(delivery.submit, "prepare_thread", prepare_thread)
+        monkeypatch.setattr(delivery.submit, "receipt", AsyncMock(return_value=receipt))
+        body = NewThread.model_validate(
+            {
+                "agent_id": "ag_012345678901234567890123456789ab",
+                delivery.MESSAGE_INPUT_FIELD: {"content": [{"type": "text", "text": "message"}]},
+                "delivery": "next_run",
+            }
+        )
+
+        async def submit(body):
+            return await delivery.accept_input(
+                session, None, actor, scope.workspace_id, body, request_key="channels-existing", thread_id=None
+            )
+
+        assert await submit(body) == receipt
+        lookup.return_value = entry
+        assert await submit(body) == receipt
+        accept.assert_awaited_once()
+        with pytest.raises(ServiceError) as rejected:
+            await submit(body.model_copy(update={"delivery": "steer"}))
+        assert rejected.value.code == "conflict"
+
+    asyncio.run(exercise())
+
+
+def test_service_write_rolls_back_if_channel_receipt_cannot_commit(channel_storage, published_agent, monkeypatch):
+    async def exercise():
+        store = store_for(channel_storage)
+        await store.query(
+            "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'QQ', 'bot', 'credentials', 1)"
+        )
+        (account,) = await store.query("SELECT * FROM @channel_accounts")
+        body = rule("Mapped", "ag_012345678901234567890123456789ab", ("channel", "private", "*"))
+        body.sender_identities = SenderIdentities(default_principal_id="owner")
+        route = await store.save_route(
+            "workspace", "route", body, "editor", True, execution_verbs={"owner": BUILT_IN_ROLES["runner"]}
+        )
+        await store.receive(incoming("pending"), "credentials")
+        worker = Deliveries(store, SimpleNamespace(storage=None), AsyncMock())
+        monkeypatch.setattr(worker, "actor", AsyncMock(return_value=object()))
+
+        async def accepted(session, *_args, **_kwargs):
+            await QuerySession(session).execute(
+                "INSERT INTO organizations (id, name) VALUES ('accept-marker', 'Accepted')"
+            )
+            return SimpleNamespace(thread=SimpleNamespace(id="thread"), entry=SimpleNamespace(id="entry"))
+
+        monkeypatch.setattr(delivery, "accept_input", accepted)
+        monkeypatch.setattr(worker, "save_receipt", AsyncMock(side_effect=RuntimeError("Receipt write failed")))
+        (job,) = await store.query("SELECT * FROM @channel_deliveries")
+        with pytest.raises(RuntimeError, match="Receipt write failed"):
+            await worker.advance(job, account, [route])
+        assert not await store.query("SELECT id FROM organizations WHERE id = 'accept-marker'")
+        (pending,) = await store.query("SELECT status, tool_key, tool_request FROM @channel_deliveries")
+        assert pending["status"] == "queued" and pending["tool_key"] and pending["tool_request"]
 
     asyncio.run(exercise())

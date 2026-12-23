@@ -93,7 +93,7 @@ Matching sources are ranked by exact conversation ID, repository, specific accou
 
 ### Execution identities
 
-Choose **All senders** to set an execution identity for matching messages across every selected account. To route two QQ accounts under your own identity, add both accounts under **Sources** and choose your identity under **All senders**. Add account-specific sender IDs to override the default. Choose **Require a sender mapping** to accept only listed senders. GitHub always requires a repository source and a named sender mapping.
+Choose **All senders** to set an execution identity for matching messages across every selected account. To route two QQ accounts under your own identity, add both accounts under **Sources** and choose your identity under **All senders**. Add account-specific sender IDs to override the default for accounts covered by **Sources**. Choose **Require a sender mapping** to accept only listed senders. GitHub always requires a repository source and a named sender mapping.
 
 The identity picker lists workspace members, including users with organization grants, and local service accounts. In a login session, an editor can select a principal with `read` and `run` whose effective workspace verbs are a subset of the editor's. The picker disables unavailable identities. Saving authorizes the selected identities for matching messages and records their current verbs as the maximum. Each wake or target submission intersects that maximum with the principal's live grants. Service applies workspace confinement and the Agent's normal tool and approval policies. A later grant increase takes effect for the route after an eligible editor saves it again.
 
@@ -114,7 +114,7 @@ In a route's editor, select **Reset conversations** and confirm to clear that ro
 
 A new target Agent resets the route's managed Thread bindings. Changing the Thread destination requires pending deliveries to settle. For a legacy route, assigning a new authorizing user starts fresh managed Threads. An existing fixed Thread ID continues to target that Thread until it is cleared or the route adopts execution identities.
 
-The plugin submits directly through the host Service and uses the same idempotency key when retrying an uncertain submission.
+Route changes are serialized with Service input acceptance and the Channels receipt. A delivery can reach Service while its binding is current. Retries reuse the original request and idempotency key.
 
 The Run receives a single text part with `Channel source` metadata followed by `sender_id: message`. The metadata includes the platform, conversation kind, and the adapter's `bot_mentioned` status. The status is `true` when the adapter identified this bot as addressed, `false` when it found no such signal, and `null` when it supplies no mention status. Attachment listings include each file's one-based index, kind, and filename. Use `channel_get_message` for full stored details such as QQ card data and quote metadata.
 

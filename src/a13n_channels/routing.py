@@ -161,6 +161,10 @@ async def github_channel_ids(db: QuerySession, workspace_id: str) -> set[str]:
     return set((await db.execute("SELECT id FROM @github_accounts WHERE workspace_id = ?", (workspace_id,))).scalars())
 
 
+async def lock_routes(db: QuerySession, workspace_id: str) -> None:
+    await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 60413))", (workspace_id,))
+
+
 async def read_routes(db: QuerySession, workspace_id: str) -> list[Route]:
     routes = []
     for row in (
@@ -255,7 +259,7 @@ def validate_route(route: RouteInput, routes: list[Route], route_id: str, github
 async def enqueue(db: QuerySession, workspace_id: str, account_id: str, message: ChannelMessage) -> None:
     if not message.text.strip():
         return
-    await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 60413))", (workspace_id,))
+    await lock_routes(db, workspace_id)
     route = select_route(
         await read_routes(db, workspace_id),
         message.channel_id,

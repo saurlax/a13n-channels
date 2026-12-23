@@ -3,6 +3,7 @@ import {
   useAccess, useApp, useNavigate, useQuery, useQueryClient, useToast, useTranslation,
 } from "@a13n/console";
 import { ChannelIcon, type Platform } from "./channel-icon";
+import { identityOptions, sourceCoversAccount, type Identity } from "./route-options";
 import { ChannelSelect } from "./select";
 
 const english = {
@@ -23,6 +24,7 @@ const english = {
   all: "All", repository: "Repository", allowedUsers: "Allowed users", user: "User",
   addUser: "Add users", removeUser: "Remove allowed users", usersPlaceholder: "Separate user IDs with commas",
   invalidUsers: "Choose a channel account and enter valid users for each row.",
+  uncoveredMapping: "Choose a channel account covered by Sources for each sender mapping.",
   identities: "Execution identities", identity: "Execution identity", allSenders: "All senders",
   noDefault: "Require a sender mapping", addMapping: "Add sender mapping", senderIds: "Sender IDs",
   upgradeIdentities: "Configure execution identities", legacyAuthority: "This route uses legacy read and run permissions.",
@@ -77,6 +79,7 @@ const chinese: typeof english = {
   all: "全部", repository: "仓库", allowedUsers: "允许的用户", user: "用户",
   addUser: "添加用户", removeUser: "移除允许的用户", usersPlaceholder: "多个用户 ID 用逗号分隔",
   invalidUsers: "请为每行选择渠道账号并填写有效的用户。",
+  uncoveredMapping: "请为每条发送者映射选择「来源」覆盖的渠道账号。",
   identities: "执行身份", identity: "执行身份", allSenders: "所有发送者",
   noDefault: "仅匹配已配置的发送者", addMapping: "添加发送者映射", senderIds: "发送者 ID",
   upgradeIdentities: "配置执行身份", legacyAuthority: "当前路由使用原有的读取和运行权限。",
@@ -115,7 +118,6 @@ const chinese: typeof english = {
 
 type Account = { id: string; name: string; platform: Platform; conversation_kinds: string[] };
 type Agent = { id: string; name: string };
-type Identity = { id: string; name: string; kind: "user" | "service_account"; can_delegate: boolean };
 type SenderIdentities = { default_principal_id: string | null; senders: Record<string, Record<string, string>> };
 type Source = { channel_id: string; kind: string; conversation_id: string; mentions_only?: boolean; repository?: string | null };
 type MultipartyFilter = "all" | "mentions";
@@ -396,18 +398,9 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
   const canRemoveSource = canEdit && sources.length > 1;
   const managesContext = policy !== "message" && !(policy === "fixed" && threadId.trim());
   const delegable = new Set(identities.filter(identity => identity.can_delegate).map(identity => identity.id));
-
-  function identityOptions(selected: string) {
-    return [
-      ...identities.map(identity => ({
-        value: identity.id,
-        label: `${identity.name}${identity.kind === "service_account" ? ` (${text.serviceAccount})` : ""}${identity.can_delegate ? "" : ` · ${text.identityUnavailable}`}`,
-        disabled: !identity.can_delegate,
-      })),
-      ...(selected && !identities.some(identity => identity.id === selected)
-        ? [{ value: selected, label: selected, disabled: true }] : []),
-    ];
-  }
+  const sourceChannels = new Set(sources.map(({ value }) => value.channel_id));
+  const mappingAccounts = accounts.filter(account => !explicit || sourceCoversAccount(sourceChannels, account));
+  const mappingAccountIds = new Set(mappingAccounts.map(account => account.id));
 
   function returnToList() {
     void client.invalidateQueries({ queryKey: app.queryKey("channel-routes") });
@@ -436,6 +429,10 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
     }
     for (const row of allowedUsers) {
       const account = accounts.find(item => item.id === row.channelId);
+      if (explicit && !mappingAccountIds.has(row.channelId)) {
+        setError(text.uncoveredMapping);
+        return;
+      }
       const users = splitList(row.users).map(user => explicit && isGitHub(account) ? user.toLowerCase() : user);
       if (!account || !users.length || (isGitHub(account) && users.some(user => !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(user)))) {
         setError(text.invalidUsers);
@@ -501,6 +498,8 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
         setError(text.githubError);
       } else if (error instanceof ApiError && error.details.field === "allowed_users") {
         setError(text.invalidUsers);
+      } else if (error instanceof ApiError && error.details.field === "sender_mapping_account") {
+        setError(text.uncoveredMapping);
       } else if (error instanceof ApiError && error.details.field === "wake_agent_id") {
         setError(text.wakeError);
       } else if (error instanceof ApiError && error.details.field === "fixed_thread_id") {
@@ -598,7 +597,7 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
         <section className="a13n-route-sources" aria-label={explicit ? text.identities : text.allowedUsers}>
           <div className="a13n-route-section-header">
             <h2>{explicit ? text.identities : text.allowedUsers}</h2>
-            {canEdit && <Button type="button" size="sm" variant="outline" disabled={disabled || !accounts.length || allowedUsers.length >= 100}
+            {canEdit && <Button type="button" size="sm" variant="outline" disabled={disabled || !mappingAccounts.length || allowedUsers.length >= 100}
               onClick={() => {
                 const id = nextUser.current++;
                 setAllowedUsers(current => [...current, { id, channelId: "", users: "", principalId: "" }]);
@@ -607,7 +606,7 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
           {explicit ? <div className="a13n-route-settings">
             <ChoiceField label={text.allSenders} description={text.identityHelp} disabled={disabled}
               value={defaultIdentity || "none"} onValueChange={value => setDefaultIdentity(value === "none" ? "" : value)}
-              options={[{ value: "none", label: text.noDefault }, ...identityOptions(defaultIdentity)]} />
+              options={[{ value: "none", label: text.noDefault }, ...identityOptions(identities, defaultIdentity, text)]} />
           </div> : <div className="a13n-route-section-header">
             <p>{text.legacyAuthority}</p>
             {canEdit && <Button type="button" size="sm" variant="outline" disabled={pending}
@@ -626,9 +625,9 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
                   <td><ChannelSelect label={text.channel} required disabled={disabled} value={row.channelId || null}
                     placeholder={text.selectChannel}
                     options={[
-                      ...accounts.map(accountOption),
-                      ...(row.channelId && !accounts.some(account => account.id === row.channelId)
-                        ? [{ value: row.channelId, label: `${text.missing} (${row.channelId})` }] : []),
+                      ...mappingAccounts.map(accountOption),
+                      ...(row.channelId && !mappingAccountIds.has(row.channelId)
+                        ? [{ value: row.channelId, label: `${text.missing} (${accounts.find(account => account.id === row.channelId)?.name ?? row.channelId})`, disabled: true }] : []),
                     ]}
                     onChange={channelId => setAllowedUsers(current => current.map(item =>
                       item.id === row.id ? { ...item, channelId, users: "" } : item))} /></td>
@@ -639,7 +638,7 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
                       setAllowedUsers(current => current.map(item => item.id === row.id ? { ...item, users } : item));
                     }} /></td>
                   {explicit && <td><ChannelSelect label={text.identity} required disabled={disabled}
-                    value={row.principalId || null} placeholder={text.selectIdentity} options={identityOptions(row.principalId)}
+                    value={row.principalId || null} placeholder={text.selectIdentity} options={identityOptions(identities, row.principalId, text)}
                     onChange={principalId => setAllowedUsers(current => current.map(item =>
                       item.id === row.id ? { ...item, principalId } : item))} /></td>}
                   {canEdit && <td className="a13n-route-source-action">
