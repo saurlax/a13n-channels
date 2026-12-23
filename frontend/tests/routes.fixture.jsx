@@ -17,9 +17,18 @@ const legacy = { ...saved, id: "legacy", name: "Legacy route", sender_identities
 const github = { ...saved, id: "github", name: "GitHub route", sources: [
   { channel_id: "gh", kind: "*", conversation_id: "*", repository: "owner/repo" },
 ], sender_identities: { default_principal_id: "owner", senders: { gh: { login: "other" } } } };
+const manyAccounts = Array.from({ length: 51 }, (_, index) => ({
+  id: `qq-${index + 1}`, name: `QQ bot ${index + 1}`, platform: "qq", conversation_kinds: ["private"],
+}));
+const manySenders = Object.fromEntries(manyAccounts.map(({ id }) => [id, { first: "owner", second: "other" }]));
+const large = {
+  ...saved, id: "large", name: "Route with 102 sender mappings", sources: [{ ...source, channel_id: "*" }],
+  sender_identities: { default_principal_id: null, senders: manySenders },
+};
 const accounts = [
   { id: "qq", name: "QQ bot", platform: "qq", conversation_kinds: ["private"] },
   { id: "gh", name: "GitHub bot", platform: "github", conversation_kinds: ["issue"] },
+  ...manyAccounts,
 ];
 const writes = [];
 let identityRequests = 0;
@@ -28,7 +37,7 @@ window.channelFixture = (path, _signal, options) => {
     writes.push([options.method, path, JSON.parse(options.body)]);
     return {};
   }
-  if (path === "/routes") return { configured: true, routes: [saved, legacy, github] };
+  if (path === "/routes") return { configured: true, routes: [saved, legacy, github, large] };
   if (path === "/accounts") return { accounts };
   if (path === "/route-agents") return { items: [{ id: "agent", name: "Assistant" }], next_cursor: null };
   if (path === "/route-identities") {
@@ -71,7 +80,7 @@ async function openRoute(key, editable = true) {
   root.render(<MemoryRouter key={++page} initialEntries={[`${base}/routes/${key}`]}>
     <QueryClientProvider client={client}><Routes><Route path={`${base}/*`} element={<App />} /></Routes></QueryClientProvider>
   </MemoryRouter>);
-  const title = { new: "Add route", saved: saved.name, legacy: legacy.name, github: github.name }[key];
+  const title = { new: "Add route", saved: saved.name, legacy: legacy.name, github: github.name, large: large.name }[key];
   await waitFor(() => document.querySelector("main") !== previous && document.querySelector("h1")?.textContent === title,
     `${key} route editor`);
 }
@@ -165,6 +174,20 @@ async function run() {
   expect(account(rows()[0]).textContent.includes("All senders") && identity(rows()[0]).textContent.includes("owner"), "Read-only view lost the default");
   expect(account(rows()[0]).disabled && identity(rows()[0]).disabled && !button("Save") && !button("Add sender mapping"), "Read-only controls are editable");
   expect(identityRequests === before, "Read-only view requested the identity directory");
+
+  await openRoute("large");
+  expect(rows().length === 102, "Existing sender mappings did not all load");
+  const addMapping = button("Add sender mapping");
+  expect(!addMapping.disabled, "Existing rows prevent adding an All senders row");
+  addMapping.click();
+  await waitFor(() => rows().length === 103, "additional sender mapping row");
+  const fallback = rows().at(-1);
+  await choose(account(fallback), "All senders");
+  expect(!sender(fallback), "Default row should have no sender input");
+  await choose(identity(fallback), "Owner");
+  button("Save").click();
+  await waitFor(() => writes.length === 5, "large route save with default");
+  verifyWrite(4, "PUT", "/routes/large", { default_principal_id: "owner", senders: manySenders });
 }
 
 run().then(() => { document.body.dataset.smoke = "passed"; }, error => {

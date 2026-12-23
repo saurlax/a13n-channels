@@ -597,7 +597,7 @@ function RouteEditor({ route, accounts, agents, identities, text, back, canEdit 
           <div className="a13n-route-section-header">
             <h2>{explicit ? text.identities : text.allowedUsers}</h2>
             {canEdit && <Button type="button" size="sm" variant="outline"
-              disabled={disabled || !canAddMapping || allowedUsers.length >= (explicit ? 101 : 100)}
+              disabled={disabled || !canAddMapping || (!explicit && allowedUsers.length >= 100)}
               onClick={() => {
                 const id = nextUser.current++;
                 setAllowedUsers(current => [...current, { id, channelId: "", users: "", principalId: "" }]);
