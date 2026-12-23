@@ -335,7 +335,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
             assert host is runtime and actor.id == "owner" and workspace_id == "workspace"
             assert allowed_verbs(actor, actor.confinement) == {"read", "run"}
             assert message.agent_id == "ag_012345678901234567890123456789ab"
-            assert message.delivery == "steer"
+            assert message.delivery == "next_run"
             assert message.options.overrides.plugins[0].plugin_key == "saurlax.channels.delivery"
             metadata, text = channel_input(message)
             identifier = prompt_name(message)
