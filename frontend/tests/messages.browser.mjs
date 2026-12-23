@@ -7,12 +7,14 @@ import { build } from "vite";
 
 const browser = process.env.A13N_TEST_BROWSER;
 const consoleModules = process.env.A13N_CONSOLE_NODE_MODULES;
+const fixture = process.argv[2] ?? "messages";
+if (!["messages", "routes"].includes(fixture)) throw Error(`Unknown browser fixture ${fixture}.`);
 if (!browser || !consoleModules) {
   throw Error("Set A13N_TEST_BROWSER to a Chromium executable and A13N_CONSOLE_NODE_MODULES to the Console node_modules directory.");
 }
 
 const tempRoot = realpathSync(tmpdir());
-const root = mkdtempSync(join(tempRoot, "a13n-messages-browser-"));
+const root = mkdtempSync(join(tempRoot, `a13n-${fixture}-browser-`));
 const modulesLink = join(root, "node_modules");
 let linked = false;
 function fixtureFile(name) {
@@ -21,7 +23,7 @@ function fixtureFile(name) {
 try {
   symlinkSync(realpathSync(consoleModules), modulesLink, process.platform === "win32" ? "junction" : "dir");
   linked = true;
-  for (const name of ["messages.fixture.jsx", "console-fixture.jsx"]) {
+  for (const name of [`${fixture}.fixture.jsx`, "console-fixture.jsx"]) {
     copyFileSync(fixtureFile(name), join(root, name));
   }
   writeFileSync(join(root, "index.html"), `<!doctype html><html><head>
@@ -35,7 +37,7 @@ try {
       [data-slot="sidebar-inset"] { height: 100vh; display: flex; flex-direction: column; min-width: 0; }
       #main-content { flex: 1; min-height: 0; min-width: 0; }
     </style>
-    </head><body><div id="root"></div><script type="module" src="./messages.fixture.jsx"></script></body></html>`);
+    </head><body><div id="root"></div><script type="module" src="./${fixture}.fixture.jsx"></script></body></html>`);
   await build({
     configFile: false,
     logLevel: "error",
@@ -57,7 +59,7 @@ try {
     const reason = result.stdout.match(/data-reason="([^"]+)"/)?.[1];
     throw Error(reason ?? result.stderr ?? "Browser fixture did not complete.");
   }
-  console.log("Messages browser regressions passed.");
+  console.log(`${fixture} browser regressions passed.`);
 } finally {
   if (dirname(realpathSync(root)) !== tempRoot) throw Error("Unexpected browser fixture path.");
   if (linked) unlinkSync(modulesLink);

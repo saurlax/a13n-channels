@@ -93,7 +93,7 @@ Matching sources are ranked by exact conversation ID, repository, specific accou
 
 ### Execution identities
 
-Choose **All senders** to set an execution identity for matching messages across every selected account. To route two QQ accounts under your own identity, add both accounts under **Sources** and choose your identity under **All senders**. Add account-specific sender IDs to override the default for accounts covered by **Sources**. Choose **Require a sender mapping** to accept only listed senders. GitHub always requires a repository source and a named sender mapping.
+In **Execution identities**, choose **All senders** from the **Channel account** menu in one row, then choose an identity in that row. To route two QQ accounts under your own identity, add both accounts under **Sources** and choose your identity in the **All senders** row. Account-specific sender mappings take priority. Remove the **All senders** row to accept only listed senders. GitHub always requires a repository source and a named sender mapping.
 
 The identity picker lists workspace members, including users with organization grants, and local service accounts. In a login session, an editor can select a principal with `read` and `run` whose effective workspace verbs are a subset of the editor's. The picker disables unavailable identities. Saving authorizes the selected identities for matching messages and records their current verbs as the maximum. Each wake or target submission intersects that maximum with the principal's live grants. Service applies workspace confinement and the Agent's normal tool and approval policies. A later grant increase takes effect for the route after an eligible editor saves it again.
 

@@ -619,11 +619,6 @@
   font-weight: 500;
 }
 
-.a13n-route-notice {
-  color: var(--a13n-secondary);
-  font-size: var(--a13n-text-sm);
-}
-
 .a13n-route-source-summary {
   display: flex;
   align-items: center;
