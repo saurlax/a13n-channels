@@ -77,6 +77,7 @@ from a13n_channels.conversations import (
 )
 from a13n_channels.database import APP_ID, Record, database
 from a13n_channels.delivery import DELIVERY_SWEEP_TIMEOUT, Deliveries
+from a13n_channels.identities import authorize_identities, list_identities
 from a13n_channels.listeners import CLOSE_MARGIN_SECONDS, LEASE_SECONDS, RENEW_SECONDS, Lease, Listener
 from a13n_channels.messages import ChannelMessage, TextReply, message_from_row
 from a13n_channels.routing import RouteInput
@@ -642,13 +643,18 @@ def definition() -> AppDefinition:
             "configured": True,
             "routes": [
                 {
-                    **route.model_dump(exclude={"binding_id", "principal_id"}),
+                    **route.model_dump(exclude={"binding_id", "principal_id", "execution_verbs"}),
                     "attention": attention.get(route.id, 0),
-                    "needs_authorization": route.principal_id is None,
+                    "needs_authorization": route.principal_id is None and route.sender_identities is None,
                 }
                 for route in routes
             ],
         }
+
+    @router.get("/route-identities", name="list_route_identities")
+    async def route_identities(runtime: CurrentRuntime, actor: Actor, workspace_id: WorkspaceId) -> list[dict]:
+        scope = await writable_scope(runtime, actor, workspace_id)
+        return await list_identities(runtime, actor, scope)
 
     @router.get("/route-agents", name="list_route_agents")
     async def route_agents(
@@ -698,6 +704,15 @@ def definition() -> AppDefinition:
         scope = await writable_scope(runtime, actor, workspace_id)
         active = require_channels()
         authorize(actor, scope, "run")
+        if create and body.sender_identities is None:
+            raise ServiceError(
+                "invalid_argument", "Choose execution identities for this route.", {"field": "sender_identities"}
+            )
+        execution_verbs = (
+            await authorize_identities(runtime, actor, scope, body.sender_identities.principals)
+            if body.sender_identities is not None
+            else {}
+        )
         agent = await agents.get_agent(runtime.storage, actor, scope.workspace_id, body.agent_id)
         if agent.archived_at or not agent.default_revision_id:
             raise ServiceError("invalid_argument", "Choose a published Agent in this workspace.")
@@ -725,9 +740,11 @@ def definition() -> AppDefinition:
                 raise ServiceError(
                     "invalid_argument", "Choose an active conversation Thread.", {"field": "fixed_thread_id"}
                 )
-        route = await active.store.save_route(scope.workspace_id, route_id, body, principal_id=actor.id, create=create)
+        route = await active.store.save_route(
+            scope.workspace_id, route_id, body, principal_id=actor.id, create=create, execution_verbs=execution_verbs
+        )
         active.changed.set()
-        return route.model_dump(exclude={"binding_id", "principal_id"})
+        return route.model_dump(exclude={"binding_id", "principal_id", "execution_verbs"})
 
     @router.post("/routes", name="add_channel_route", status_code=201)
     async def add_route(body: RouteInput, runtime: CurrentRuntime, actor: Actor, workspace_id: WorkspaceId) -> dict:

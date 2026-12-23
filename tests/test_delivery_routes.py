@@ -25,7 +25,7 @@ from a13n_channels.delivery import Deliveries
 from a13n_channels.listeners import Lease
 from a13n_channels.messages import ChannelMessage
 from a13n_channels.replies import Replies
-from a13n_channels.routing import RouteInput, Source, select_route
+from a13n_channels.routing import RouteInput, SenderIdentities, Source, select_route
 
 
 def channel_input(message):
@@ -35,6 +35,17 @@ def channel_input(message):
 
 def prompt_name(message):
     return channel_input(message)[1].split(": prompt-", 1)[1]
+
+
+def mock_submit(monkeypatch, create, append=None):
+    async def accept_input(_session, runtime, actor, workspace, body, *, request_key, thread_id):
+        if thread_id is None:
+            receipt, _ = await create(runtime, actor, workspace, body, request_key=request_key)
+        else:
+            receipt, _ = await append(runtime, actor, workspace, thread_id, body, request_key=request_key)
+        return receipt
+
+    monkeypatch.setattr(delivery, "accept_input", accept_input)
 
 
 @pytest.mark.parametrize("field", ["input", "payload"])
@@ -119,20 +130,6 @@ def test_workspace_rules_use_most_specific_match_even_when_disabled(channel_stor
     asyncio.run(exercise())
 
 
-@pytest.fixture
-def published_agent(monkeypatch):
-    async def agent(_storage, _actor, _workspace, agent_id):
-        return SimpleNamespace(
-            id=agent_id, default_revision_id="apr_012345678901234567890123456789ab", archived_at=None
-        )
-
-    async def revision(_storage, _actor, _workspace, _agent_id, revision_id):
-        return SimpleNamespace(id=revision_id, config=SimpleNamespace(model="model", plugins=[]))
-
-    monkeypatch.setattr(delivery.agents, "get_agent", agent)
-    monkeypatch.setattr(delivery.agents, "get_revision", revision)
-
-
 def incoming(message_id, conversation="user"):
     return ChannelMessage(
         id=message_id,
@@ -190,7 +187,7 @@ def test_qq_mention_reaches_model_in_channel_source(
             return_value=(SimpleNamespace(thread=SimpleNamespace(id="thread"), entry=SimpleNamespace(id="entry")), True)
         )
         monkeypatch.setattr(Deliveries, "actor", AsyncMock(return_value=object()))
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
+        mock_submit(monkeypatch, create)
         deliveries = Deliveries(store, SimpleNamespace(storage=None), AsyncMock())
         await deliveries.process({"channel": account})
 
@@ -302,7 +299,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
             assert storage is runtime.storage
             yield object()
 
-        async def owner(_session, current_access, principal_id, *, confinement):
+        async def owner(_session, current_access, principal_id, *, confinement, share=False):
             assert current_access is access and principal_id == "owner"
             assert confinement.workspace_id == "workspace" and confinement.organization_id == "org"
             verbs = frozenset({"admin", "write", "read", "run"} if owner_active else {"read"})
@@ -403,8 +400,7 @@ def test_matched_text_retries_same_submission_and_reuses_source_thread(
         monkeypatch.setattr(delivery, "open_attachment", download)
         monkeypatch.setattr(delivery.uploads, "stage", stage)
         monkeypatch.setattr(delivery.assets, "create_asset", create_asset)
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(delivery.entries, "get_entry", read_entry)
         monkeypatch.setattr(delivery.runs, "get", read_run)
 
@@ -495,14 +491,14 @@ def test_thread_destination_controls_reuse_and_queue_order(
         async def append(_runtime, _actor, _workspace, thread_id, message, *, request_key):
             return accept(message, thread_id)
 
-        async def actor(_self, _principal, _account):
+        async def actor(_self, _principal, _account, *, ceiling, session=None):
+            assert ceiling is None
             return object()
 
         async def collect(_self, _job, _actor, _account):
             pass
 
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(Deliveries, "actor", actor)
         monkeypatch.setattr(Deliveries, "collect", collect)
         monkeypatch.setattr(Deliveries, "has_context_activity", AsyncMock(return_value=True))
@@ -545,8 +541,7 @@ def test_managed_thread_rolls_over_after_idle_and_freezes_retry(channel_storage,
             submissions.append((name, thread_id, request_key))
             return SimpleNamespace(thread=SimpleNamespace(id=thread_id), entry=SimpleNamespace(id=name)), True
 
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(Deliveries, "actor", AsyncMock(return_value=object()))
         monkeypatch.setattr(Deliveries, "collect", AsyncMock())
         activity = AsyncMock(side_effect=[True, True, False])
@@ -627,8 +622,7 @@ def test_reset_conversations_keeps_running_and_frozen_deliveries_on_their_thread
                 raise ServiceError("unavailable", "Receipt unavailable.")
             return receipt(name, thread_id)
 
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
-        monkeypatch.setattr(delivery.submit, "submit_message", append)
+        mock_submit(monkeypatch, create, append)
         monkeypatch.setattr(Deliveries, "actor", AsyncMock(return_value=object()))
         collect = AsyncMock()
         monkeypatch.setattr(Deliveries, "collect", collect)
@@ -747,8 +741,17 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storag
             wake_agent_id="ag_abcdefabcdefabcdefabcdefabcdefab",
             multiparty_messages="mentions",
             sources=[Source(channel_id="channel", kind="*", conversation_id="*")],
+            sender_identities=SenderIdentities(default_principal_id="default", senders={"channel": {"user": "owner"}}),
         )
-        await store.save_route("workspace", "wake", route, principal_id="owner", create=True)
+        ceiling = frozenset({"read", "run"})
+        await store.save_route(
+            "workspace",
+            "wake",
+            route,
+            principal_id="editor",
+            create=True,
+            execution_verbs={"owner": ceiling, "default": ceiling},
+        )
         group = incoming("plain").model_copy(update={"kind": "group", "bot_mentioned": False})
         await store.receive(group, "credentials")
         await store.receive(group.model_copy(update={"id": "mention", "bot_mentioned": True}), "credentials")
@@ -764,12 +767,14 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storag
         async def jobs():
             return await store.query("SELECT * FROM @channel_deliveries WHERE message_id = 'mention'")
 
-        async def actor(*_args):
-            return object()
+        async def actor(_self, principal, _account, *, ceiling, session=None):
+            assert principal == "owner" and ceiling == frozenset({"read", "run"})
+            return principal
 
         submitted = []
 
-        async def create(_runtime, _actor, _workspace, body, *, request_key):
+        async def create(_runtime, actor, _workspace, body, *, request_key):
+            assert actor == "owner"
             submitted.append((body, request_key))
             return SimpleNamespace(thread=SimpleNamespace(id="thr_new"), entry=SimpleNamespace(id="inb_new")), True
 
@@ -780,7 +785,7 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storag
             return SimpleNamespace(status="completed", resumed_by_id=None, output=output)
 
         monkeypatch.setattr(Deliveries, "actor", actor)
-        monkeypatch.setattr(delivery.submit, "create_thread", create)
+        mock_submit(monkeypatch, create)
         monkeypatch.setattr(delivery.entries, "get_entry", entry)
         monkeypatch.setattr(delivery.runs, "get", run)
         deliveries = Deliveries(store, SimpleNamespace(storage=None), AsyncMock())
@@ -806,7 +811,8 @@ def test_wake_filter_runs_before_the_main_agent(output, expected, channel_storag
     asyncio.run(exercise())
 
 
-def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_storage, monkeypatch):
+@pytest.mark.parametrize("mapped", [False, True])
+def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_storage, monkeypatch, mapped):
     import httpx
     from a13n_harness.configuration import RunConfiguration
     from pydantic_ai import ModelRetry
@@ -820,12 +826,23 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_sto
             "INSERT INTO @qq_accounts VALUES ('channel', 'org', 'workspace', 'Bot', 'bot', 'credentials', 1)"
         )
         account = (await store.query("SELECT *, 'qq' AS platform FROM @qq_accounts"))[0]
+        route = rule("Assistant", "agent", ("channel", "private", "*"))
+        ceiling = frozenset({"read", "run"})
+        if mapped:
+            route = route.model_copy(
+                update={
+                    "sender_identities": SenderIdentities(
+                        senders={"channel": {"user": "owner", "other": "owner"}}, default_principal_id="default"
+                    )
+                }
+            )
         await store.save_route(
             "workspace",
             "route",
-            rule("Assistant", "agent", ("channel", "private", "*")),
+            route,
             principal_id="owner",
             create=True,
+            execution_verbs={"owner": ceiling, "default": ceiling} if mapped else None,
         )
         url = "https://qq.example.com/photo.png?rkey=private"
         source_message = QQInbound.model_validate(
@@ -877,7 +894,8 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_sto
         async def enabled_accounts():
             return {"channel": account}
 
-        async def actor(principal_id, _account):
+        async def actor(principal_id, _account, *, ceiling):
+            assert ceiling == (frozenset({"read", "run"}) if mapped else None)
             return Principal(principal_id, "user", (Grant("org", "workspace", frozenset({"read", "run"})),))
 
         sent = []
@@ -967,6 +985,14 @@ def test_channel_tools_use_trusted_delivery_and_do_not_repeat_a_send(channel_sto
         keys["entry"] = "channels-fabricated"
         with pytest.raises(ModelRetry, match="no longer active"):
             await plugin.channel_send_message(ctx, "reply")
+        if mapped:
+            keys["entry"] = "channels-trusted"
+            changed = route.model_copy(update={"sender_identities": SenderIdentities(default_principal_id="default")})
+            await store.save_route(
+                "workspace", "route", changed, principal_id="owner", create=False, execution_verbs={"default": ceiling}
+            )
+            with pytest.raises(ModelRetry, match="no longer active"):
+                await plugin.channel_send_message(ctx, "reply")
 
     asyncio.run(exercise())
 
@@ -1153,7 +1179,7 @@ def test_repository_sources_and_account_allowlists_round_trip(channel_storage):
                 update={"sources": [Source(channel_id="gh", kind="*", conversation_id="*", repository="owner/repo")]}
             )
             await store.save_route("workspace", "duplicate", duplicate, principal_id="owner", create=True)
-        with pytest.raises(ServiceError, match="allowed users"):
+        with pytest.raises(ServiceError, match="specific GitHub senders"):
             await store.save_route(
                 "workspace", "repo", body.model_copy(update={"allowed_users": {}}), principal_id="owner", create=False
             )
@@ -1176,7 +1202,7 @@ def test_obsolete_github_route_cannot_deliver_or_be_enabled(channel_storage):
         routes = await store.routes("workspace")
         assert select_route(routes, "gh", "issue", "owner/repo#7", sender_id="alice") is None
         (before,) = routes
-        with pytest.raises(ServiceError, match="allowed users"):
+        with pytest.raises(ServiceError, match="specific GitHub senders"):
             body = RouteInput.model_validate(before.model_dump())
             await store.save_route("workspace", "legacy", body, principal_id="owner", create=False)
 

@@ -738,6 +738,10 @@ div.a13n-route-page {
   width: 100%;
 }
 
+.a13n-route-identity-table table {
+  min-width: 640px;
+}
+
 .a13n-route-source-table col.a13n-route-source-action {
   width: 40px;
 }
